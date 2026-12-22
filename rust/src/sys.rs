@@ -319,7 +319,8 @@ impl Addr {
 pub struct Udp {
     pub fd: i32,
     pub v6: bool,
-    /// Whether the kernel splits a batch of datagrams for us (Linux).
+    /// Whether the kernel splits a batch of datagrams for us.
+    #[cfg(target_os = "linux")]
     batches: std::cell::Cell<bool>,
 }
 #[cfg(target_os = "linux")]
@@ -365,7 +366,16 @@ impl Udp {
                         a.len = size_of::<sockaddr_in>() as socklen_t;
                     }
                     if bind(fd, &a.s as *const _ as *const sockaddr, a.len) == 0 {
-                        return Some((Udp { fd, v6, batches: (cfg!(target_os = "linux")).into() }, port));
+                        // The port is at the same place for both families.
+                        getsockname(fd, &mut a.s as *mut _ as *mut sockaddr, &mut a.len);
+                        let port = u16::from_be((*(&a.s as *const _ as *const sockaddr_in)).sin_port);
+                        let udp = Udp {
+                            fd,
+                            v6,
+                            #[cfg(target_os = "linux")]
+                            batches: true.into(),
+                        };
+                        return Some((udp, port));
                     }
                 }
                 close(fd);

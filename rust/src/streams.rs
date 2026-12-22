@@ -2,7 +2,7 @@
 use crate::cli::{self, End, Kind, Opts};
 use crate::client;
 use crate::link::*;
-use crate::mux::{Exec, Mux, X11};
+use crate::mux::{connect_request, Exec, Mux, X11};
 use crate::path::*;
 use crate::sys::*;
 use libc::*;
@@ -87,8 +87,6 @@ fn x11(o: &Opts) -> Result<(X11, String), String> {
         let h = list.lines().find(|l| l.contains("MIT-MAGIC-COOKIE-1"))?.split_whitespace().last()?.to_string();
         (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>().filter(|v| v.len() == 16)
     };
-    let mut fake = vec![0; 16];
-    random(&mut fake);
     let mut until = u64::MAX;
     let real = if o.conf.on("forwardx11trusted") {
         cookie(run(&["list", &name]))
@@ -116,8 +114,8 @@ fn x11(o: &Opts) -> Result<(X11, String), String> {
         c
     };
     // A display that needs no cookie accepts any.
-    let real = real.unwrap_or_else(|| fake.clone());
-    Ok((X11 { display: to, real, fake, until }, screen))
+    let real = real.unwrap_or_else(|| vec![0; 16]);
+    Ok((X11 { display: to, real, fake: vec![], until }, screen))
 }
 
 // ---- connecting --------------------------------------------------------------------------------------
@@ -237,14 +235,25 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
             a += f;
         }
     }
-    if let Some((x, screen)) = &x {
-        a += &format!(" --x11 {}:{screen}", x.fake.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    if let Some((_, screen)) = &x {
+        a += &format!(" --x11 {screen}");
     }
     if o.kind == Kind::Subsystem {
         a += &format!(" --subsystem {}", client::safe(o.command.as_deref().unwrap_or("")));
     }
     if let Some(c) = o.command.as_ref().filter(|_| terminal) {
         a += &format!(" -- {}", c.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+    // What to run goes along with the login, which saves a round trip. A command that may count on
+    // remote forwardings has to wait for those.
+    let ask = match &o.kind {
+        Kind::Terminal | Kind::Nothing => vec![],
+        Kind::Connect(to) => connect_request(to),
+        k => Exec { command: o.command.as_deref(), subsystem: *k == Kind::Subsystem, pty: (*k == Kind::PipedTerminal).then_some((cols, rows)) }.request(),
+    };
+    let early = !ask.is_empty() && ask.len() < 40_000 && o.conf.forwards("remoteforward").is_empty();
+    if early {
+        a += &format!(" --open {}", ask.iter().map(|b| format!("{b:02x}")).collect::<String>());
     }
     let start = match login(&o, &a) {
         Ok(s) => s,
@@ -271,7 +280,7 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
         eprintln!("mrg: {} detached session{} on {}: mrg attach {}", start.others, if start.others == 1 { "" } else { "s" }, o.host, o.host);
     }
     let now = now();
-    let (lanes, aes) = (start.lanes.clone(), start.aes);
+    let (lanes, aes, cookie) = (start.lanes.clone(), start.aes, start.cookie.clone());
     let info = StartInfo { lanes: lanes.clone(), aes };
     let host = Host::new(o.clone(), start, now);
     let mut side = None;
@@ -280,14 +289,14 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
         let mut m = Mux::new(Link::new(&lanes[n].1, aes, false, now), false);
         m.link.ping = true; // the server learns our address even if there is nothing to say yet
         m.agent = agent;
-        m.x11 = x.map(|x| x.0);
+        m.x11 = x.zip(cookie).map(|((x, _), fake)| X11 { fake, ..x });
         side = Some(Side { mux: m, path: Path::new(&host, n, lanes[n].0, now)?, at: 0 });
+    }
+    if !terminal {
+        return pipes(&o, side.unwrap(), back.as_mut(), if early { &[] } else { &ask });
     }
     if let Some(s) = side.as_mut() {
         forwardings(&o, &mut s.mux);
-        if !terminal {
-            return pipes(&o, side.unwrap(), back.as_mut(), (cols, rows));
-        }
     }
     client::run(&o, &info, Path::new(&host, 0, lanes[0].0, now)?, side)
 }
@@ -328,7 +337,7 @@ impl Escape {
 }
 
 /// Commands without a terminal here, -N and -W.
-fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, size: (usize, usize)) -> Result<i32, String> {
+fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, ask: &[u8]) -> Result<i32, String> {
     let sig = signals(&[SIGINT, SIGTERM, SIGHUP, SIGWINCH, SIGQUIT]);
     let mut tio = None;
     let mut undo = vec![];
@@ -348,8 +357,7 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, size: (usize,
             p.0
         };
         let (output, error) = (std(1), std(2));
-        let pty = (o.kind == Kind::PipedTerminal).then_some(size);
-        if pty.is_some() && !o.no_input {
+        if o.kind == Kind::PipedTerminal && !o.no_input {
             tio = get_termios(0);
             if let Some(t) = &tio {
                 set_raw(0, t);
@@ -361,9 +369,13 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, size: (usize,
             }
         }
         match &o.kind {
-            Kind::Connect(to) => s.mux.stdio(to, input, output),
-            k => s.mux.exec(&Exec { command: o.command.as_deref(), subsystem: *k == Kind::Subsystem, pty }, input, output, error, own),
+            Kind::Connect(_) => s.mux.stdio(input, output),
+            _ => s.mux.exec(input, output, error, own),
         }
+    }
+    forwardings(o, &mut s.mux);
+    if !ask.is_empty() {
+        s.mux.request(ask);
     }
     let every = o.conf.number("serveraliveinterval") * 1_000_000;
     let limit = if every > 0 { every * o.conf.number("serveralivecountmax").max(1) } else { u64::MAX };

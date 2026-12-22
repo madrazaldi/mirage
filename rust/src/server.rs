@@ -23,9 +23,11 @@ pub struct Args {
     pub mux: bool,
     pub aes: bool,
     pub agent: bool,
-    /// cookie:screen
+    /// The screen number of the client's display.
     pub x11: Option<String>,
     pub subsystem: Option<String>,
+    /// The first stream to open, as `Exec::request` puts it.
+    pub open: Vec<u8>,
 }
 
 const ORPHAN_LIMIT: u64 = 7 * 24 * 3600 * 1_000_000;
@@ -38,7 +40,8 @@ const LAG: usize = 4 << 20;
 fn dir() -> Result<PathBuf, String> {
     let uid = unsafe { getuid() };
     let d = match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(d) if !d.is_empty() && std::path::Path::new(&d).is_dir() => PathBuf::from(d).join("mirage"),
+        // systemd deletes /run/user/N when the user's last login ends, but sessions go on.
+        Ok(d) if !d.is_empty() && !d.starts_with("/run/user/") && std::path::Path::new(&d).is_dir() => PathBuf::from(d).join("mirage"),
         _ => PathBuf::from(format!("/tmp/mirage-{uid}")),
     };
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -169,9 +172,12 @@ fn restore_env(path: bool) {
     }
 }
 
-/// Points programs at a display of ours; the client swaps the cookie for the real one.
-fn start_x11(m: &mut Mux, spec: &str) -> Result<(), String> {
-    let (cookie, screen) = spec.split_once(':').ok_or("bad request")?;
+/// Points programs at a display of ours. Returns its cookie, which the client swaps for the real one.
+/// (It is made here so that it never appears on a command line, where other users could read it.)
+fn start_x11(m: &mut Mux, screen: &str) -> Result<String, String> {
+    let mut cookie = [0; 16];
+    random(&mut cookie);
+    let cookie = hex(&cookie);
     let n = m.listen_x11().ok_or("no free display")?;
     let path = std::env::var("PATH").unwrap_or_default() + ":/usr/bin:/opt/X11/bin:/usr/X11R6/bin";
     let mut c = std::process::Command::new("xauth");
@@ -180,7 +186,7 @@ fn start_x11(m: &mut Mux, spec: &str) -> Result<(), String> {
     let _ = write!(c.stdin.take().unwrap(), "remove unix:{n}.{screen}\nadd unix:{n}.{screen} MIT-MAGIC-COOKIE-1 {cookie}\n");
     let _ = c.wait();
     std::env::set_var("DISPLAY", format!("localhost:{n}.{screen}"));
-    Ok(())
+    Ok(cookie)
 }
 
 // ---- starting -----------------------------------------------------------------------------------
@@ -223,11 +229,20 @@ pub fn start(a: Args, attach: Option<&str>) -> Result<i32, String> {
         random(&mut key);
         Ok::<_, String>((udp, port, key))
     };
+    // The relay's sockets exist from the start, so that the first output need not wait for the
+    // client to say where it is: it goes back with the login.
+    let mut relays = vec![];
+    let mut relay = || {
+        let (udp, port) = Udp::bind(0, 0).ok_or("cannot open a UDP socket")?;
+        relays.push(udp);
+        Ok::<_, String>(port)
+    };
     let others = if a.terminal && attach.is_none() { sessions().iter().filter(|s| !s.1).count() } else { 0 };
     restore_env(a.command.is_none() || !a.terminal);
     let term = if have_terminfo(&a.term) { a.term.clone() } else { "xterm-256color".into() };
     let mut lanes = vec![];
     let mut mux = None;
+    let mut cookie = None;
     if a.mux {
         let (udp, port, key) = fresh()?;
         let mut m = Mux::new(Link::new(&key, aes, true, now()), true);
@@ -237,43 +252,54 @@ pub fn start(a: Args, attach: Option<&str>) -> Result<i32, String> {
             Some("clientspecified") => None,
             _ => Some(false),
         };
-        if let Some(e) = a.x11.as_ref().and_then(|x| start_x11(&mut m, x).err()) {
-            eprintln!("mrg: X11 forwarding does not work: {e}");
+        match a.x11.as_ref().map(|x| start_x11(&mut m, x)) {
+            Some(Ok(c)) => cookie = Some(format!("x11:{c}")),
+            Some(Err(e)) => eprintln!("mrg: X11 forwarding does not work: {e}"),
+            None => {}
         }
         mux = Some((udp, port, key, m));
     }
     let mut owner = None;
     if let Some(name) = attach {
-        let (name, r) = attach_to(&d, name, &format!("attach {} {} {}", a.size.0, a.size.1, aes as u8))?;
+        let (name, r) = attach_to(&d, name, &format!("attach {} {} {} {}", a.size.0, a.size.1, aes as u8, relay()?))?;
         lanes.push(r.trim().to_string());
         owner = Some(name);
     } else if a.terminal {
         let (udp, port, key) = fresh()?;
+        let peer = loopback(&udp, relay()?);
         let pid = detach()?;
         if pid == 0 {
-            drop(mux);
-            return session(a, &term, &d, udp, port, key, aes);
+            drop((mux, relays));
+            return session(a, &term, &d, (udp, port, peer), Link::new(&key, aes, true, now()));
         }
         lanes.push(format!("{port}:{}", hex(&key)));
         owner = Some(pid.to_string());
     }
     if let Some((udp, port, key, mut m)) = mux {
+        let peer = loopback(&udp, relay()?);
         if detach()? == 0 {
+            drop(relays);
             if a.agent {
                 let p = agent_path(&d, &owner.unwrap_or_else(|| std::process::id().to_string()));
                 if m.listen_agent(&p).is_ok() {
                     std::env::set_var("SSH_AUTH_SOCK", &p);
                 }
             }
-            return streams(m, udp);
+            return streams(m, udp, peer, &a.open);
         }
         lanes.push(format!("{port}:{}", hex(&key)));
     }
+    let ports = lanes.clone();
+    lanes.extend(cookie);
     println!("MRG2 {} {} {others} {}", aes as u8, server_ip(), lanes.join(" "));
     let _ = std::io::stdout().flush();
     // Until the client has found a direct way, the ssh connection carries its datagrams.
-    let ports: Vec<u16> = lanes.iter().filter_map(|l| l.split(':').next()?.parse().ok()).collect();
-    relay(&ports)
+    let ports = ports.iter().filter_map(|l| l.split(':').next()?.parse().ok());
+    relay_between(relays.into_iter().zip(ports).collect())
+}
+
+fn loopback(udp: &Udp, port: u16) -> Option<Addr> {
+    udp.resolve("127.0.0.1", port).first().copied()
 }
 
 /// The agent socket belongs to the session, so that it works again after `mrg attach -A`.
@@ -300,14 +326,17 @@ fn attach_to(d: &std::path::Path, name: &str, msg: &str) -> Result<(String, Stri
 }
 
 /// Serves commands and forwardings until the client is done with them.
-fn streams(mut m: Mux, udp: Udp) -> Result<i32, String> {
+fn streams(mut m: Mux, udp: Udp, mut peer: Option<Addr>, open: &[u8]) -> Result<i32, String> {
     let sig = signals(&[SIGCHLD, SIGTERM]);
     unsafe {
         signal(SIGHUP, SIG_IGN);
     }
-    let (mut peer, mut buf, mut out): (Option<Addr>, _, _) = (None, vec![0u8; 65536], vec![]);
+    let (mut buf, mut out) = (vec![0u8; 65536], vec![]);
     let mut now = now();
-    let born = now;
+    let born = m.link.heard;
+    if !open.is_empty() {
+        m.requested(open, now);
+    }
     loop {
         let mut f = vec![pfd(udp.fd, POLLIN), pfd(sig, POLLIN)];
         m.fds(&mut f);
@@ -350,7 +379,7 @@ fn streams(mut m: Mux, udp: Udp) -> Result<i32, String> {
         // A client checks in every 20 s even when there is nothing to do.
         let quiet = now - m.link.heard;
         m.away(quiet > 90_000_000);
-        if m.link.peer_bye.is_some() || quiet > STREAMS_LIMIT || (peer.is_none() && now - born > 60_000_000) || (m.finished() && quiet > 30_000_000) {
+        if m.link.peer_bye.is_some() || quiet > STREAMS_LIMIT || (m.link.heard == born && now - born > 60_000_000) || (m.finished() && quiet > 30_000_000) {
             break;
         }
     }
@@ -490,7 +519,7 @@ impl Server {
 }
 
 /// One interactive session: a shell or a program on a pseudo-terminal.
-fn session(a: Args, term: &str, d: &std::path::Path, udp: Udp, port: u16, key: [u8; 32], aes: bool) -> Result<i32, String> {
+fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u16, Option<Addr>), link: Link) -> Result<i32, String> {
     let sig = signals(&[SIGCHLD, SIGTERM]);
     unsafe {
         signal(SIGHUP, SIG_IGN);
@@ -519,8 +548,8 @@ fn session(a: Args, term: &str, d: &std::path::Path, udp: Udp, port: u16, key: [
         port,
         pty,
         pid,
-        link: Link::new(&key, aes, true, now),
-        peer: None,
+        link,
+        peer,
         enc: Encoder::new(),
         dec: Decoder::new(),
         vt: Vt::new(a.size.0, a.size.1, 2000),
@@ -536,7 +565,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, udp: Udp, port: u16, key: [
         state_at: 0,
         orphan: false,
     };
-    let born = now;
+    let born = s.link.heard;
     let mut buf = vec![0u8; 65536];
     let mut exit: Option<(u8, u64)> = None;
     let mut exit_sent = false;
@@ -595,6 +624,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, udp: Udp, port: u16, key: [
                         }
                     }
                     K_REDRAW => s.repaint(),
+                    K_FILLER => s.link.uniform = true,
                     K_HANGUP => {
                         // Like ssh, closing the window ends an idle shell; running work is kept.
                         s.orphan = true;
@@ -701,6 +731,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, udp: Udp, port: u16, key: [
                         let z = |i: usize| w.get(i).and_then(|x| x.parse().ok()).unwrap_or(80);
                         s.resize(z(1), z(2));
                         let k = s.rekey(w.get(3) == Some(&"1"), now);
+                        s.peer = w.get(4).and_then(|p| loopback(&s.udp, p.parse().ok()?));
                         let _ = writeln!(c, "{}:{}", s.port, hex(&k));
                     }
                     Some("kill") => {
@@ -716,7 +747,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, udp: Udp, port: u16, key: [
             }
         }
         s.pump(now);
-        if (s.peer.is_none() && now - born > 60_000_000 && s.link.heard == born) || now - s.link.heard > ORPHAN_LIMIT {
+        if (now - born > 60_000_000 && s.link.heard == born) || now - s.link.heard > ORPHAN_LIMIT {
             unsafe {
                 kill(-s.pid, SIGHUP);
             }
@@ -729,13 +760,11 @@ fn session(a: Args, term: &str, d: &std::path::Path, udp: Udp, port: u16, key: [
 
 /// Carries datagrams between an ssh connection and the UDP ports of up to two links: on standard
 /// input and output, each is length:u16le, link:u8, bytes.
-pub fn relay(ports: &[u16]) -> Result<i32, String> {
-    let mut lanes = vec![];
-    for p in ports.iter().take(2) {
-        let udp = Udp::bind(0, 0).ok_or("cannot open a UDP socket")?.0;
-        let to = *udp.resolve("127.0.0.1", *p).first().ok_or("no loopback")?;
-        lanes.push((udp, to));
-    }
+pub fn relay_to(ports: &[u16]) -> Result<i32, String> {
+    relay_between(ports.iter().take(2).filter_map(|p| Some((Udp::bind(0, 0)?.0, *p))).collect())
+}
+fn relay_between(lanes: Vec<(Udp, u16)>) -> Result<i32, String> {
+    let lanes: Vec<(Udp, Addr)> = lanes.into_iter().filter_map(|(u, p)| loopback(&u, p).map(|a| (u, a))).collect();
     let (mut rb, mut wb) = (Queue::default(), Queue::default());
     let mut buf = vec![0u8; 65536];
     nonblock(0);

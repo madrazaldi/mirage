@@ -57,6 +57,11 @@ def far(port):
 # ---- cases
 rnd = random.Random(5)
 if case == "far": pass
+elif case == "sniff":      # started by the hook of "hide", with the rights to do it
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)); s.bind(("vc", 0))
+    while True:
+        d, a = s.recvfrom(2000)
+        if len(d) > 42 and d[23] == 17: print(time.monotonic(), int(a[2] == 4), len(d), flush=True)
 elif case == "exec":
     same("output, errors and status", ["lab", "echo out; echo err >&2; exit 7"])
     same("input", ["lab", "wc -c; exit 3"], b"x" * 100000)
@@ -96,6 +101,16 @@ elif case == "escapes":
     t.write(b"\r"); t.pump(0.3); t.write(b"~\x1a"); t.pump(1); t.write(b"echo local $((6*7))\r"); t.pump(0.6); check("~^Z suspends", "local 42" in t.text(), t.text())
     t.write(b"fg\r"); t.pump(1.0); t.write(b"echo back $((6*8))\r"); t.pump(1.0); check("fg brings the screen back", "back 48" in t.text() and "far> " in t.text(), t.text())
     t.write(b"\r"); t.pump(0.3); t.write(b"~."); t.pump(1.0); t.write(b"echo now $((7*7))\r"); t.pump(0.5); check("~. leaves", "now 49" in t.text(), t.text())
+elif case == "hide":       # packets must say neither when nor how many keys were pressed
+    def sizes(extra, keys):
+        t = Term([*MRG, *extra, "lab", "--", "bash", "--norc"]); t.wait_for("$", 8); t.pump(1.5 if not extra else 2)
+        a = time.monotonic()
+        for k in keys: t.write(k); t.pump(0.07)
+        t.pump(0.9); b = time.monotonic(); time.sleep(0.1); got = [(int(l[1]), int(l[2])) for l in map(str.split, open(f"{L}/sniff")) if a < float(l[0]) < b]
+        text = t.text(); t.close(); return [n for out, n in got if out], [n for out, n in got if not out], text
+    out, back, text = sizes(["--hide-typing"], [b"a", b"b", b"\x1b[D", b"c"]); check("typing works", "acb" in text, text)
+    check("a steady stream of equal packets leaves", len(out) > 40 and len(set(out)) == 1, out); check("and equal ones come back", len(set(back)) == 1, back)
+    out, _, _ = sizes([], [b"a", b"b", b"c", b"d"]); check(f"only on request ({len(out)} packets for 4 keys)", len(out) < 20, out)
 elif case == "files":
     os.makedirs(f"{H}/src/sub"); blob = rnd.randbytes(400_000); open(f"{H}/src/a b", "wb").write(blob); open(f"{H}/src/sub/t", "w").write("text\n" * 50000)
     env = dict(os.environ, PATH=os.environ["PATH"])
@@ -114,7 +129,7 @@ elif case == "files":
     git("init", "-q", "--bare", f"{H}/repo"); git("init", "-q", "-b", "main", f"{H}/src"); git("-C", f"{H}/src", "add", "-A"); git("-C", f"{H}/src", "commit", "-qm", "x")
     r = git("-C", f"{H}/src", "push", "-q", f"lab:{H}/repo", "main"); check("git push", r[0] == 0, r)
     r = git("clone", "-q", "-b", "main", f"lab:{H}/repo", f"{H}/clone"); check("git clone", r[0] == 0 and tree(f"{H}/clone") == tree(f"{H}/src"), r)
-    r = git("clone", "-q", "-b", "main", f"ssh://lab{H}/repo", f"{H}/clone2"); check("git clone ssh://", r[0] == 0, r)
+    r = git("clone", "-q", "-b", "main", f"ssh://lab:2222{H}/repo", f"{H}/clone2"); check("git clone ssh:// with a port", r[0] == 0, r)
     env = dict(os.environ, PATH=f"{L}/bin:" + os.environ["PATH"]); os.makedirs(f"{L}/bin"); os.symlink(BIN["rust"], f"{L}/bin/ssh")
     r = run([f"{L}/bin/ssh", "-F", f"{L}/ssh", "lab", "echo $0; exit 5"], env=env); check("under the name ssh, on a host without mrg", r[0] == 5, r)
 elif case == "local":
@@ -151,6 +166,7 @@ elif case == "remote":
     r = run([*SSH, "lab", "ss -Hltn 'sport = :9001'"]); check("only local programs can reach it", b"127.0.0.1:9001" in r[1] and b"0.0.0.0:9001" not in r[1], r)
     r = run([*MRG, "-N", "-o", "ExitOnForwardFailure=yes", "-R", "9001:localhost:1", "lab"], timeout=10); check("ExitOnForwardFailure", r[0] == 255 and b"9001" in r[2], r)
     r = run([*MRG, "-R", "9001:localhost:1", "lab", "echo still"], timeout=10); check("otherwise only a warning", r[1] == b"still\n" and b"9001" in r[2], r)
+    r = run([*MRG, "-R", "9005:localhost:7100", "lab", "python3 -c \"import socket;s=socket.create_connection(('127.0.0.1',9005),5);s.sendall(b'hey');s.shutdown(1);print(b''.join(iter(lambda:s.recv(999),b'')))\""]); check("a command finds its forwarding ready", b"HEY<eof>" in r[1], r)
     p.send_signal(signal.SIGTERM); p.wait(5); check("the far port is free again", until(lambda: b"9001" not in run([*SSH, "lab", "ss -Hltn"])[1], 4))
 elif case == "background":
     far(7001)

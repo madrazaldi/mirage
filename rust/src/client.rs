@@ -407,6 +407,7 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
     let mut s = Screen { vt: Vt::new(cols, rows, 0), fd: if tty < 0 { 1 } else { tty }, out: vec![], shown: None, batch: vec![], undo: vec![], batch_at: 0, banner: String::new(), notice: String::new(), notice_until: 0, cpr_ours: vec![] };
     let mut p = Predictor::new(o.predict);
     let mut l = Link::new(&start.lanes[0].1, start.aes, false, now);
+    l.uniform = o.hide_typing;
     let mut dec = Decoder::new();
     let mut inp = Input { enc: Encoder::new(), motion: None, motion_at: 0, paste: false, line_start: true, escape: o.escape, tilde: false, act: None, hide: o.hide_typing, held: vec![], tick: 0, chaff_until: 0 };
     let mut code: Option<Result<i32, String>> = None;
@@ -534,7 +535,7 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
                 random(&mut x);
                 inp.chaff_until = now + 1_000_000 + u16::from_le_bytes(x) as u64 * 16;
             } else if now < inp.chaff_until {
-                l.push(K_RAW, vec![]);
+                l.push(K_FILLER, vec![]);
             }
             inp.tick = now + 20_000;
         }

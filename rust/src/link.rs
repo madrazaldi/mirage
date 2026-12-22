@@ -25,6 +25,8 @@ const F_BYE: u8 = 32;
 const F_PAD: u8 = 64; // the last byte says how many bytes at the end are padding
 /// Full datagrams on quick links are padded to one size, so that the kernel can take them in batches.
 const PADDED: usize = 1176;
+/// Size of all small datagrams while key presses are being hidden.
+const UNIFORM: usize = 160;
 
 pub const K_OUT: u8 = 0; // compressed bytes
 pub const K_RAW: u8 = 1; // plain bytes
@@ -33,6 +35,7 @@ pub const K_STATE: u8 = 3; // tty flags, foreground process group
 pub const K_EXIT: u8 = 4; // exit status
 pub const K_HANGUP: u8 = 5; // the client's terminal went away
 pub const K_REDRAW: u8 = 6; // the client needs the whole screen again
+pub const K_FILLER: u8 = 7; // stands in for a key that was not pressed (--hide-typing)
 
 /// Whether this processor has instructions for AES-GCM, which make it the faster choice.
 pub fn fast_aes() -> bool {
@@ -135,6 +138,8 @@ pub struct Link {
     dups: VecDeque<(u64, u64)>, // (due, frame)
     pick: Vec<u64>,
     pub ping: bool,
+    /// Whether to make all small datagrams the same size.
+    pub uniform: bool,
     // receiving
     next: u64,
     early: VecDeque<Option<(u8, Vec<u8>)>>, // frames after `next`
@@ -202,6 +207,7 @@ impl Link {
             dups: VecDeque::new(),
             pick: vec![],
             ping: false,
+            uniform: false,
             next: 0,
             early: VecDeque::new(),
             got: Ranges::default(),
@@ -493,10 +499,11 @@ impl Link {
         }
         self.fresh = self.fresh.max(fresh);
         let size = out.len() - at + 16;
-        if size > 1000 && size < PADDED && self.quick() {
+        let full = if size > 1000 && self.quick() { PADDED } else if self.uniform { UNIFORM } else { 0 };
+        if size < full {
             out[fl] |= F_PAD;
-            out.resize(at + PADDED - 17, 0);
-            out.push((PADDED - size) as u8);
+            out.resize(at + full - 17, 0);
+            out.push((full - size) as u8);
         }
         // A packet too full to say what is missing is followed by one that does.
         self.ack_at = if crowded { 1 } else { 0 };

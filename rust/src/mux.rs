@@ -318,6 +318,40 @@ pub struct Exec<'a> {
     pub pty: Option<(usize, usize)>,
 }
 
+impl Exec<'_> {
+    /// The message that opens it as the first stream (0, with errors on 2).
+    pub fn request(&self) -> Vec<u8> {
+        let mut m = vec![0, O_EXEC, self.subsystem as u8 | (self.command.is_some() as u8) << 1 | (self.pty.is_some() as u8) << 2, 2];
+        let (cols, rows) = self.pty.unwrap_or((0, 0));
+        put_varint(&mut m, cols as u64);
+        put_varint(&mut m, rows as u64);
+        put_str(&mut m, self.command.unwrap_or(""));
+        m
+    }
+}
+/// The message that opens a connection as the first stream (ssh -W).
+pub fn connect_request(to: &End) -> Vec<u8> {
+    let mut m = vec![0];
+    m.extend(end_request(to));
+    m
+}
+fn end_request(to: &End) -> Vec<u8> {
+    let mut m = vec![];
+    match to {
+        End::Unix(p) => {
+            m.push(O_UNIX);
+            put_str(&mut m, p);
+        }
+        End::Tcp(h, p) => {
+            m.push(O_TCP);
+            put_varint(&mut m, *p as u64);
+            put_str(&mut m, h.as_deref().unwrap_or("localhost"));
+        }
+        End::Socks => {}
+    }
+    m
+}
+
 pub struct Mux {
     pub link: Link,
     enc: Encoder,
@@ -429,27 +463,11 @@ impl Mux {
         self.chans.insert(id, c);
         id
     }
-    fn open(&mut self, id: u64, what: u8, rest: &[u8]) {
+    fn open(&mut self, id: u64, what: &[u8]) {
         let mut m = vec![];
         put_varint(&mut m, id);
-        m.push(what);
-        m.extend_from_slice(rest);
+        m.extend_from_slice(what);
         self.message(M_OPEN, &m);
-    }
-    fn open_end(&mut self, id: u64, to: &End) {
-        let mut m = vec![];
-        match to {
-            End::Unix(p) => {
-                put_str(&mut m, p);
-                self.open(id, O_UNIX, &m);
-            }
-            End::Tcp(h, p) => {
-                put_varint(&mut m, *p as u64);
-                put_str(&mut m, h.as_deref().unwrap_or("localhost"));
-                self.open(id, O_TCP, &m);
-            }
-            End::Socks => {}
-        }
     }
     fn connect(&mut self, id: u64, to: End) {
         let (tell, wake) = (self.tell.clone(), self.wake[1]);
@@ -463,30 +481,30 @@ impl Mux {
 
     // ---- the client's requests ---------------------------------------------------------------
 
-    /// Runs a command on the server with our standard streams, which are closed at the end if `own`.
-    pub fn exec(&mut self, x: &Exec, input: i32, output: i32, error: i32, own: bool) {
+    /// Joins the command that `Exec::request` asks for with our standard streams, which are closed at
+    /// the end if `own`. Comes before any other stream, since the request has settled the ids.
+    pub fn exec(&mut self, input: i32, output: i32, error: i32, own: bool) {
         let mut c = Chan::new(input, output, Wait::No);
         (c.own, c.forward) = (own, false);
         let id = self.add(c);
         let mut e = Chan::new(-1, error, Wait::No);
         (e.own, e.forward, e.read_done) = (own, false, true);
         let err = self.add(e);
-        let mut m = vec![x.subsystem as u8 | (x.command.is_some() as u8) << 1 | (x.pty.is_some() as u8) << 2];
-        put_varint(&mut m, err);
-        let (cols, rows) = x.pty.unwrap_or((0, 0));
-        put_varint(&mut m, cols as u64);
-        put_varint(&mut m, rows as u64);
-        put_str(&mut m, x.command.unwrap_or(""));
-        self.open(id, O_EXEC, &m);
         self.main = vec![id, err];
     }
-    /// Joins our standard input and output to an address reached from the server.
-    pub fn stdio(&mut self, to: &End, input: i32, output: i32) {
+    /// Sends a request that was too long to go along with the login.
+    pub fn request(&mut self, m: &[u8]) {
+        self.message(M_OPEN, m);
+    }
+    /// Acts on the request that came with the login.
+    pub fn requested(&mut self, m: &[u8], now: u64) {
+        self.on_open(m, now);
+    }
+    /// Joins our standard input and output to the address that `connect_request` asks for.
+    pub fn stdio(&mut self, input: i32, output: i32) {
         let mut c = Chan::new(input, output, Wait::No);
         (c.own, c.forward) = (false, false);
-        let id = self.add(c);
-        self.open_end(id, to);
-        self.main = vec![id];
+        self.main = vec![self.add(c)];
     }
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let mut m = vec![C_SIZE];
@@ -901,14 +919,15 @@ impl Mux {
         let wait = if matches!(to, Accept::To(End::Socks)) { Wait::Socks(false) } else { Wait::No };
         let id = self.add(Chan::new(fd, fd, wait));
         match to {
-            Accept::To(e) => self.open_end(id, &e),
+            Accept::To(End::Socks) => {}
+            Accept::To(e) => self.open(id, &end_request(&e)),
             Accept::Forward(req) => {
-                let mut m = vec![];
+                let mut m = vec![O_FORWARDED];
                 put_varint(&mut m, req);
-                self.open(id, O_FORWARDED, &m);
+                self.open(id, &m);
             }
-            Accept::Agent => self.open(id, O_AGENT, &[]),
-            Accept::X11 => self.open(id, O_X11, &[]),
+            Accept::Agent => self.open(id, &[O_AGENT]),
+            Accept::X11 => self.open(id, &[O_X11]),
         }
     }
 
@@ -936,7 +955,7 @@ impl Mux {
                     to.push(&a);
                     if ours {
                         c.wait = Wait::No;
-                        self.open_end(id, &end);
+                        self.open(id, &end_request(&end));
                     } else {
                         c.eaten += n;
                         c.wait = Wait::Connect;

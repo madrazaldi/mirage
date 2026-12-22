@@ -53,6 +53,10 @@ fn finish(r: Result<i32, String>) -> ! {
     }
 }
 
+pub fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2).filter_map(|k| u8::from_str_radix(s.get(2 * k..2 * k + 2)?, 16).ok()).collect()
+}
+
 fn server_main(v: &[String]) -> ! {
     let mut a = server::Args { size: (80, 24), ports: (60001, 60999), ..Default::default() };
     let mut names = vec![];
@@ -85,9 +89,9 @@ fn server_main(v: &[String]) -> ! {
                     }
                     "--x11" => a.x11 = Some(val),
                     "--subsystem" => a.subsystem = Some(val),
+                    "--open" => a.open = unhex(&val),
                     "--" => {
-                        let b: Vec<u8> = (0..val.len() / 2).filter_map(|k| u8::from_str_radix(val.get(2 * k..2 * k + 2)?, 16).ok()).collect();
-                        a.command = Some(String::from_utf8_lossy(&b).into_owned());
+                        a.command = Some(String::from_utf8_lossy(&unhex(&val)).into_owned());
                         break;
                     }
                     _ => die(&format!("this host's mrg does not know {s}; update it with mrg install")),
@@ -119,7 +123,7 @@ fn main() {
     let first = v.first().map(|s| s.as_str()).unwrap_or("");
     match first {
         "server" => server_main(&v[1..]),
-        "relay" => finish(server::relay(&v[1..].iter().filter_map(|p| p.parse().ok()).collect::<Vec<_>>())),
+        "relay" => finish(server::relay_to(&v[1..].iter().filter_map(|p| p.parse().ok()).collect::<Vec<_>>())),
         "version" | "--version" => {
             println!("mrg {}", env!("CARGO_PKG_VERSION"));
             return;

@@ -461,10 +461,6 @@ impl Decoder {
         d.buf[..DICT.len()].copy_from_slice(DICT);
         d
     }
-    #[cfg(test)]
-    fn new_small() -> Self {
-        Decoder { m: Model::new(), buf: vec![0; BUF], pos: DICT.len(), state: 0, rep: 1 }
-    }
     pub fn decode(&mut self, body: &[u8], out: &mut Vec<u8>) -> Option<()> {
         let mut at = 0;
         let v = crate::sys::get_varint(body, &mut at)? as usize;
@@ -627,7 +623,7 @@ mod tests {
                 r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 b.push((r >> 40) as u8);
             }
-            let _ = Decoder::new_small().decode(&b, &mut vec![]);
+            let _ = Decoder::new().decode(&b, &mut vec![]);
         }
     }
 }

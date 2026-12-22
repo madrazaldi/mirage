@@ -64,6 +64,8 @@ pub struct Start {
     pub aes: bool,
     ips: String,
     pub others: u32,
+    /// The cookie of the display the server made, if X11 is forwarded.
+    pub cookie: Option<Vec<u8>>,
     relay: Relay,
 }
 pub enum Fail {
@@ -142,6 +144,7 @@ pub fn login(o: &Opts, args: &str) -> Result<Start, Fail> {
             let f: Vec<&str> = r.split(' ').collect();
             let lanes: Option<Vec<_>> = f.get(3..).filter(|l| !l.is_empty()).map(|l| l.iter().filter_map(|x| lane(x)).collect());
             let Some(lanes) = lanes else { continue };
+            let cookie = f.iter().find_map(|x| x.strip_prefix("x11:")).map(crate::unhex).filter(|c| c.len() == 16);
             for fd in [rfd, wfd] {
                 nonblock(fd);
             }
@@ -154,7 +157,7 @@ pub fn login(o: &Opts, args: &str) -> Result<Start, Fail> {
             });
             cli::set_plain(o, false);
             let relay = Relay { child, rfd, wfd, rbuf: got, wbuf: Queue::default(), inbox: Default::default(), dead: false };
-            return Ok(Start { lanes, aes: f[0] == "1", ips: f[1].into(), others: f[2].parse().unwrap_or(0), relay });
+            return Ok(Start { lanes, aes: f[0] == "1", ips: f[1].into(), others: f[2].parse().unwrap_or(0), cookie, relay });
         }
         match read_fd(rfd, &mut buf) {
             Io::N(n) => got.extend_from_slice(&buf[..n]),

@@ -2,7 +2,7 @@
 """Times typing over a real connection, using only the standard library (Linux and macOS).
 
 usage: quick.py CMD...      e.g.  quick.py ssh -t myserver bash --norc
-                                  quick.py mirage myserver -- bash --norc
+                                  quick.py mrg myserver -- bash --norc
 Types letters into whatever CMD opens and reports how long each takes to appear. Never presses Enter."""
 import fcntl, os, pty, re, select, signal, struct, sys, termios, time
 cmd = sys.argv[1:]
