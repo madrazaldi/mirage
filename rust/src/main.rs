@@ -35,7 +35,7 @@ options of its own:
   --ports LOW:HIGH       UDP ports the server may use (default 60001:60999)
   --remote COMMAND       mrg command on the host (default: mrg)
   --ssh COMMAND          ssh command to use (default: ssh)
-  --stats FILE           write connection statistics on exit
+  --stats FILE           write statistics about a terminal session on exit
 
 inside a session, after Enter: ~. disconnects (work still running on the host is kept),
 ~^Z suspends, ~# counts forwarded connections, ~~ types a ~, ~? lists these.

@@ -304,6 +304,16 @@ elif case == "silence":    # the hook drops everything from 4 s to 40 s
     want = hashlib.md5(d).hexdigest(); t.pump(53 - (time.monotonic() - T0), lambda: want in t.text()); check("a long paste, meanwhile, into -t with redirected output", want in t.text(), (at, t.text())); t.close()
     out = p.communicate()[0]; check("a command that ends during 36 s without network", p.wait(5) == 0 and out == b"".join(b"%d\n" % i for i in range(1, 200001)), (p.returncode, len(out)))
     q.pump(4); check("and one at a terminal", q.dead and "all done" in q.text(), q.text())
+elif case == "goodbye":    # the server must learn that we are done, whichever way we talked to it
+    left = lambda: run([*SSH, "lab", "pgrep -fc '[m]rg server start'"])[1].strip()
+    for how in ([], ["--via", "ssh"], ["--via", "udp"]):
+        rc = []
+        for k in range(3):
+            v = [bg([*MRG, *how, "lab", f"true {i}"]) for i in range(8)]; rc += [p.wait(20) for p in v]
+        n = until(lambda: left() == b"0", 4); check(f"nothing is left on the server after 24 commands {' '.join(how)}", n and not any(rc), (left(), rc))
+        run([*SSH, "lab", "pkill -f '[m]rg server start'"])
+    check("nor here", until(lambda: run(["pgrep", "-f", "BatchMode|mrg relay|mrg server"])[1] == b"", 4), run(["pgrep", "-af", "mrg"]))
+    r = [run(["timeout", "--preserve-status", "2", *t, "-N", "lab"])[0] for t in (SSH, MRG)]; check("-N ends with the same status when stopped", r[0] == r[1], r)
 elif case == "noudp":      # the hook blocks UDP
     a = time.monotonic(); r = run([*MRG, "lab", "echo hi"]); check(f"a command without UDP ({time.monotonic() - a:.1f} s)", r[1] == b"hi\n", r)
     data = rnd.randbytes(2_000_000); r = run([*MRG, "lab", "cat"], data); check("2 MB there and back", r[1] == data, (r[0], len(r[1]), r[2]))

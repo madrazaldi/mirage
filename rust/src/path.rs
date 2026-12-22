@@ -156,7 +156,7 @@ pub fn login(o: &Opts, args: &str) -> Result<Start, Fail> {
                 *say.lock().unwrap() = Say::Nothing;
             });
             cli::set_plain(o, false);
-            let relay = Relay { child, rfd, wfd, rbuf: got, wbuf: Queue::default(), inbox: Default::default(), dead: false };
+            let relay = Relay { child, rfd, wfd, rbuf: got, wbuf: Queue::default(), inbox: Default::default(), dead: false, leaving: false };
             return Ok(Start { lanes, aes: f[0] == "1", ips: f[1].into(), others: f[2].parse().unwrap_or(0), cookie, relay });
         }
         match read_fd(rfd, &mut buf) {
@@ -207,15 +207,27 @@ struct Relay {
     wbuf: Queue,
     inbox: [Vec<Vec<u8>>; 2],
     dead: bool,
+    /// Ends by itself, so there is no need to stop it.
+    leaving: bool,
 }
 impl Relay {
+    /// Lets ssh deliver what it was given, after which both of its ends close.
+    fn leave(&mut self) {
+        let end = now() + 500_000;
+        while !self.wbuf.is_empty() && now() < end && self.wbuf.write_to(self.wfd) {
+            poll_until(&mut [pfd(self.wfd, POLLOUT)], end);
+        }
+        self.child.stdin = None;
+        self.wfd = -1;
+        self.leaving = true;
+    }
     fn start(o: &Opts, ports: &str) -> Option<Relay> {
         use std::os::fd::AsRawFd;
         let child = ssh_cmd(o, true, &remote_cmd(&o.remote, &format!("relay {ports}"))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let (rfd, wfd) = (child.stdout.as_ref()?.as_raw_fd(), child.stdin.as_ref()?.as_raw_fd());
         nonblock(rfd);
         nonblock(wfd);
-        Some(Relay { child, rfd, wfd, rbuf: vec![], wbuf: Queue::default(), inbox: Default::default(), dead: false })
+        Some(Relay { child, rfd, wfd, rbuf: vec![], wbuf: Queue::default(), inbox: Default::default(), dead: false, leaving: false })
     }
     fn send(&mut self, lane: u8, d: &[u8]) {
         if self.wbuf.len() < 1 << 17 {
@@ -250,6 +262,9 @@ impl Relay {
 }
 impl Drop for Relay {
     fn drop(&mut self) {
+        if self.leaving {
+            return;
+        }
         // Asked politely, ssh closes its connection; a shared connection stays for its other users.
         let pid = self.child.id() as i32;
         unsafe { kill(pid, SIGTERM) };
@@ -463,7 +478,21 @@ impl Path {
         Ok(())
     }
 
+    /// Says goodbye in every way there is, and more than once: nobody waits for an answer, and a
+    /// server that misses it would stay for hours.
+    pub fn bye(&mut self, l: &mut Link) {
+        for _ in 0..3 {
+            l.bye = Some(0);
+            self.send(l, now());
+        }
+        // An ssh whose connection is dead would linger, so that one is stopped.
+        if let Some(r) = self.host.borrow_mut().relay.as_mut().filter(|_| !self.stuck()) {
+            r.leave();
+        }
+    }
+
     pub fn send(&mut self, l: &mut Link, now: u64) {
+        let leaving = l.bye.is_some();
         let settled = self.connected && !self.stuck();
         if settled && !self.on_relay {
             return transmit(l, &self.udp, &self.addrs[0], &mut self.out, now);
@@ -475,7 +504,7 @@ impl Path {
                 break;
             }
             // Until one path has proved itself, try them all.
-            if self.direct && !(settled && self.on_relay) {
+            if self.direct && (leaving || !(settled && self.on_relay)) {
                 for a in self.addrs.iter().take(6) {
                     self.udp.send(a, &self.out);
                 }
