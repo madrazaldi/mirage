@@ -307,8 +307,9 @@ elif case == "silence":    # the hook drops everything from 4 s to 40 s
 elif case == "goodbye":    # the server must learn that we are done, whichever way we talked to it
     left = lambda: run([*SSH, "lab", "pgrep -fc '[m]rg server start'"])[1].strip()
     for how in ([], ["--via", "ssh"], ["--via", "udp"]):
+        rc = []
         for k in range(3):
-            v = [bg([*MRG, *how, "lab", f"true {i}"]) for i in range(8)]; rc = [p.wait(20) for p in v]
+            v = [bg([*MRG, *how, "lab", f"true {i}"]) for i in range(8)]; rc += [p.wait(20) for p in v]
         n = until(lambda: left() == b"0", 4); check(f"nothing is left on the server after 24 commands {' '.join(how)}", n and not any(rc), (left(), rc))
         run([*SSH, "lab", "pkill -f '[m]rg server start'"])
     check("nor here", until(lambda: run(["pgrep", "-f", "BatchMode|mrg relay|mrg server"])[1] == b"", 4), run(["pgrep", "-af", "mrg"]))
