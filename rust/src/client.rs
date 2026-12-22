@@ -627,6 +627,9 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
     }
 
     // ---- leave the terminal as it was found
+    if !early.is_empty() {
+        s.feed(&early, now);
+    }
     let undo = if s.batch.is_empty() { s.undo_overlay() } else { std::mem::take(&mut s.undo) };
     s.out.extend_from_slice(&undo);
     let b = std::mem::take(&mut s.batch);

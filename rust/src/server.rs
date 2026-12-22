@@ -379,7 +379,7 @@ fn streams(mut m: Mux, udp: Udp, mut peer: Option<Addr>, open: &[u8]) -> Result<
         // A client checks in every 20 s even when there is nothing to do.
         let quiet = now - m.link.heard;
         m.away(quiet > 90_000_000);
-        if m.link.peer_bye.is_some() || quiet > STREAMS_LIMIT || (m.link.heard == born && now - born > 60_000_000) || (m.finished() && quiet > 30_000_000) {
+        if m.link.peer_bye.is_some() || quiet > STREAMS_LIMIT || (m.link.heard == born && now - born > 60_000_000) || (m.finished() && m.link.idle() && quiet > 30_000_000) {
             break;
         }
     }

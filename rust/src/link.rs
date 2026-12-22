@@ -580,7 +580,8 @@ impl Link {
         } else if seq > self.top + (1 << 31) && seq >= 1 << 32 {
             seq -= 1 << 32;
         }
-        if seq + 1024 <= self.top || (seq < self.top && self.seen[(seq / 64 % 16) as usize] >> (seq % 64) & 1 == 1) {
+        // Words of the bitmap are cleared whole, so only 15 of the 16 are sure to be complete.
+        if seq + 960 <= self.top || (seq < self.top && self.seen[(seq / 64 % 16) as usize] >> (seq % 64) & 1 == 1) {
             return None;
         }
         let n = d.len() - 16;
@@ -655,13 +656,16 @@ impl Link {
             let mut n = 0;
             while at < p.len() {
                 let v = get_varint(p, &mut at)?;
-                idx = if n == 0 { v } else { idx + 1 + v };
+                idx = if n == 0 { v } else { v.checked_add(idx + 1)? };
                 n += 1;
                 let lk = get_varint(p, &mut at)?;
                 let len = (lk >> 3) as usize;
                 let body = p.get(at..at + len)?;
                 at += len;
-                if idx < self.next || idx > self.next + 65536 {
+                if idx > self.next + 65536 {
+                    return None;
+                }
+                if idx < self.next {
                     continue;
                 }
                 self.last_got = idx;
@@ -879,6 +883,35 @@ mod tests {
             }
         }
         (now - begin) as f64 / 1e6
+    }
+
+    #[test]
+    fn takes_nothing_twice() {
+        let mut now = 1_000_000;
+        let (mut a, mut b) = (Link::new(&[7; 32], true, false, now), Link::new(&[7; 32], true, true, now));
+        let mut sent: Vec<Vec<u8>> = vec![];
+        for _ in 0..3000 {
+            now += 1000;
+            a.bye = Some(0); // something to send every time
+            let mut d = vec![];
+            assert!(a.poll(now, &mut d));
+            sent.push(d);
+        }
+        // Mostly in order, with gaps of every size up to more than the window, some filled later.
+        let mut at = 0;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..400usize {
+            at += 1 + i * i % 64 + if i % 50 == 49 { 1100 } else { 0 };
+            for k in [at, at.saturating_sub(i % 40)] {
+                let Some(d) = sent.get(k) else { continue };
+                let new = b.receive(&mut d.clone(), now).is_some();
+                assert_eq!(new, seen.insert(k), "datagram {k}");
+            }
+            for k in seen.iter().filter(|k| **k + 1100 > at) {
+                assert!(b.receive(&mut sent[*k].clone(), now).is_none(), "{k} again after {at}");
+            }
+        }
+        assert!(seen.len() > 60);
     }
 
     #[test]

@@ -74,6 +74,9 @@ Nothing is drawn early until the program has been seen to echo typing, and never
 - `-X` needs a display that can hand out restricted access. If it cannot, mrg refuses, and `-Y` still works.
 - A key that `authorized_keys` ties to one fixed command runs that command twice on first use: once when mrg
   looks for itself and once through plain ssh. mrg then remembers for a day that the host is plain. Use `ssh` for such keys.
+- A forwarded agent is told that requests come from another machine, as ssh does, but not which one. Keys
+  added with `ssh-add -h` (limited to certain hosts) are therefore never usable through `mrg -A`. Use `ssh -A` for those.
+- With `ExitOnForwardFailure`, a command that has a terminal and needs a `-R` runs through plain ssh.
 - ssh hides when you press keys by sending filler packets. Here that is `--hide-typing`, off by default
   because it costs about 50 packets per second while you type.
 - Output is compressed before it is encrypted, so packet sizes reveal a little about content, as with `ssh -C`.

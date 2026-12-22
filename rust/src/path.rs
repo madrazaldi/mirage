@@ -239,7 +239,10 @@ impl Relay {
         while let Some(h) = self.rbuf.get(at..at + 3) {
             let (n, lane) = (u16::from_le_bytes([h[0], h[1]]) as usize, h[2] as usize & 1);
             let Some(d) = self.rbuf.get(at + 3..at + 3 + n) else { break };
-            self.inbox[lane].push(d.to_vec());
+            // Nobody may be left to read one of the two.
+            if self.inbox[lane].len() < 4096 {
+                self.inbox[lane].push(d.to_vec());
+            }
             at += 3 + n;
         }
         self.rbuf.drain(..at);
@@ -248,13 +251,9 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         // Asked politely, ssh closes its connection; a shared connection stays for its other users.
-        unsafe { kill(self.child.id() as i32, SIGTERM) };
-        for _ in 0..20 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        let pid = self.child.id() as i32;
+        unsafe { kill(pid, SIGTERM) };
+        let _ = std::thread::Builder::new().spawn(move || unsafe { waitpid(pid, std::ptr::null_mut(), 0) });
     }
 }
 

@@ -188,6 +188,53 @@ elif case == "agent":
     t.write(b"cat\r"); t.pump(0.4); t.close(); time.sleep(0.5)
     t = Term([BIN["rust"], "attach", "-F", f"{L}/ssh", "--remote", BIN["rust"], "-A", "lab"], env=e); t.wait_for("cat", 8); t.pump(0.3); t.write(b"\x03"); t.pump(0.3); t.write(b"clear\r"); t.pump(0.4); t.write(b"ssh-add -l\r"); ok = t.pump(3, lambda: "SHA256" in t.text()); check("again after attach", ok, t.text()); t.write(b"exit\r"); t.pump(1)
     os.kill(int(pid), 15)
+elif case == "limits":     # what the user's settings forbid stays forbidden
+    e = dict(os.environ); out = run(["ssh-agent", "-a", f"{L}/agent"])[1].decode(); e["SSH_AUTH_SOCK"] = f"{L}/agent"; pid = re.search(r"PID=(\d+)", out)[1]
+    run([*SSH, "lab", "true"]); open(f"{L}/kh2", "w").write(open(f"{L}/kh").read().replace("[10.9.0.2]:2222", "lab"))
+    run(["ssh-keygen", "-qN", "", "-f", f"{L}/limited"]); r = run(["ssh-add", "-q", "-h", "lab", "-H", f"{L}/kh2", f"{L}/limited"], env=e); here = run(["ssh-add", "-l"], env=e)[1]; check("(a key for one host only)", here, r)
+    r = run([*MRG, "-A", "lab", "ssh-add -l"], env=e); check("cannot be used by that host through -A", r[1] == b"The agent has no identities.\n", r)
+    run(["ssh-add", "-q", f"{L}/id"], env=e); same("others can", ["-A", "-o", f"IdentityAgent={L}/agent", "lab", "ssh-add -l"])
+    r = run([*MRG, "-A", "-o", "IdentityAgent=none", "lab", "ssh-add -l"], env=e); check("IdentityAgent none", b"SHA256" not in r[1] and r[0] == 2, r)
+    os.kill(int(pid), 15)
+    server(7100); ask = r"b'\x05\x01\x00\x05\x01\x00\x03\x09localhost\x1b\xbc'"
+    socks = lambda port: run([*SSH, "lab", f"python3 -c \"import socket;s=socket.create_connection(('127.0.0.1',{port}),5);s.sendall({ask}+b'hey');s.shutdown(1);print(b''.join(iter(lambda:s.recv(999),b'')))\""])[1]
+    for i, (v, ok) in enumerate([("none", False), ("localhost:7101", False), ("localhost:7100", True)]):
+        p = bg([*MRG, "-N", "-o", f"PermitRemoteOpen={v}", "-R", f"{9003 + i}", "lab"]); r = until(lambda: socks(9003 + i)); check(f"PermitRemoteOpen {v}", r and (b"HEY" in r) == ok, r); p.terminate()
+    s = socket.socket(); s.bind(("127.0.0.1", 8040)); s.listen(5)
+    for k, f in (("-L", "8040:localhost:1"), ("-R", "9040:localhost:1")):
+        if k == "-R": h = bg([*MRG, "-N", "-R", f, "lab"]); until(lambda: b":9040" in run([*SSH, "lab", "ss -Hltn"])[1])
+        for how in ([], ["-tt"]):
+            r = run([*MRG, *how, "-o", "ExitOnForwardFailure=yes", k, f, "lab", f"touch {L}/ran"]); time.sleep(0.2); check(f"ExitOnForwardFailure, {k} {' '.join(how)}: nothing runs", r[0] == 255 and not os.path.exists(f"{L}/ran"), r)
+    t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9040:localhost:1", "lab", f"touch {L}/ran"]); t.pump(5); check("nor at a terminal", t.dead and not os.path.exists(f"{L}/ran"), t.text())
+    r = run([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9041:localhost:1", "-L", "8041:localhost:1", "lab", "echo ran"]); check("but it does if all is well", r == (0, b"ran\n", b""), r)
+    f = f"{L}/taken"; open(f, "w").write("mine"); r = run([*MRG, "-R", f"{f}:localhost:7100", "lab", "echo"]); check("a file in the way of -R stays", open(f).read() == "mine" and b"failed" in r[2], r)
+    f = f"{L}/sock"; p = bg([*MRG, "-N", "-R", f"{f}:localhost:7100", "lab"]); until(lambda: os.path.exists(f)); os.unlink(f); open(f, "w").write("mine"); p.terminate(); p.wait(); time.sleep(1); check("so does one put there later", os.path.exists(f) and open(f).read() == "mine")
+elif case == "ends":       # nothing is lost when one side is done before the other
+    big = rnd.randbytes(6_000_000); md5 = hashlib.md5(big).hexdigest()
+    open(f"{L}/sink.py", "w").write("""import socket,hashlib,time,sys
+s=socket.socket(); s.setsockopt(1,2,1); s.bind(('127.0.0.1',7002)); s.listen(5); print('up',flush=True)
+for i in range(3):
+    c=s.accept()[0]; c.shutdown(1); h=hashlib.md5()
+    while (d:=c.recv(65536)): h.update(d); time.sleep(0.005)
+    open(sys.argv[1]+str(i),'w').write(h.hexdigest())
+""")
+    p = bg([*SSH, "lab", sys.executable, f"{L}/sink.py", f"{L}/sum"]); p.stdout.readline()
+    got = lambda i: until(lambda: open(f"{L}/sum{i}").read(), 8)
+    p = bg([*MRG, "-L", "8001:localhost:7002", "lab", "sleep 0.6"]); s = until(lambda: socket.create_connection(("127.0.0.1", 8001), 3)); check("the far side closes first", s.recv(9) == b""); time.sleep(1); s.sendall(big); s.close()
+    check("an upload after the end of the command arrives", got(0) == md5); check("which then ends", p.wait(8) == 0)
+    p = subprocess.Popen([*MRG, "-W", "localhost:7002", "lab"], stdin=subprocess.PIPE, stdout=subprocess.PIPE); a = time.monotonic(); r = p.stdout.read(); check("-W passes on the end of the output", r == b"" and time.monotonic() - a < 5)
+    try: p.stdin.write(big); p.stdin.close()
+    except OSError as e: print(e)
+    check("and still takes input", got(1) == md5); check("and ends", p.wait(8) == 0)
+    far(7001); p = subprocess.Popen([*MRG, "-L", "8030:localhost:7001", "-W", "localhost:7001", "lab"], stdin=subprocess.PIPE, stdout=subprocess.PIPE); p.stdin.write(b"x"); p.stdin.flush(); r = p.stdout.read(1)
+    check("-W forwards nothing else, as in ssh", r == b"X" and b":8030" not in run(["ss", "-Hltn"])[1], r); p.stdin.close(); p.wait(8)
+    same("-- before the host", ["--", "lab", "-x", "y"], norm=lambda r: r[0]); same("options of the command stay its own", ["--", "lab", "echo", "-T", "-n"])
+    ok = 0
+    for i in range(8):
+        t = Term([*MRG, "lab", "echo quick; echo brown"]); t.write = lambda b: None; t.pump(8); ok += "quick\nbrown" in t.text()
+    check("the output of a quick command at a terminal that answers nothing", ok == 8, ok)
+    p = bg([*MRG, "-N", "-L", "8050:10.9.0.77:80", "-L", "8001:localhost:7001", "lab"]); until(lambda: talk(8001)); v = [socket.create_connection(("127.0.0.1", 8050), 3) for _ in range(700)]; time.sleep(1); r = p.poll(); [s.close() for s in v]
+    check("700 connections that go nowhere do no harm", r is None and until(lambda: talk(8001), 8) == b"HELLO<eof>", r)
 elif case == "x11":
     os.makedirs("/tmp/.X11-unix", exist_ok=True); n = 200 + os.getpid() % 500; sock = f"/tmp/.X11-unix/X{n}"; real = "ab" * 16; seen = []
     s = socket.socket(socket.AF_UNIX); s.bind(sock); s.listen(5)
@@ -231,6 +278,15 @@ elif case == "busy":       # a big copy must not get in the way of typing
     check(f"echo takes {calm:.0f} ms alone, {busy:.0f} ms during a copy", busy < calm + 60)
 elif case == "outage":     # the hook drops everything from 4 s to 12 s
     p = bg([*MRG, "lab", "sh -c 'for i in $(seq 1 30); do echo $i; sleep 0.4; done'"]); out = p.stdout.read(); rc = p.wait(20); check("a command survives 8 s without network", rc == 0 and out.split() == [b"%d" % i for i in range(1, 31)], (rc, out))
+elif case == "silence":    # the hook drops everything from 4 s to 40 s
+    T0 = time.monotonic(); p = bg([*MRG, "lab", "sleep 5; seq 200000"]); q = Term([*MRG, "lab", "--", "sh", "-c", "sleep 5; echo all done"])
+    t = Term(["sh", "-c", f"{MRG[0]} -t lab 'stty raw -echo; echo go; head -c 8000000 | md5sum' | cat"]); t.pump(8, lambda: "go" in t.text()); os.set_blocking(t.fd, False); d = b"0123456789" * 800000; at = 0; time.sleep(max(0, 5 - (time.monotonic() - T0))); end = time.monotonic() + 45
+    while at < len(d) and time.monotonic() < end:
+        try: at += os.write(t.fd, d[at:at + 4096])
+        except BlockingIOError: t.pump(0.01)
+    want = hashlib.md5(d).hexdigest(); t.pump(53 - (time.monotonic() - T0), lambda: want in t.text()); check("a long paste, meanwhile, into -t with redirected output", want in t.text(), (at, t.text())); t.close()
+    out = p.communicate()[0]; check("a command that ends during 36 s without network", p.wait(5) == 0 and out == b"".join(b"%d\n" % i for i in range(1, 200001)), (p.returncode, len(out)))
+    q.pump(4); check("and one at a terminal", q.dead and "all done" in q.text(), q.text())
 elif case == "noudp":      # the hook blocks UDP
     a = time.monotonic(); r = run([*MRG, "lab", "echo hi"]); check(f"a command without UDP ({time.monotonic() - a:.1f} s)", r[1] == b"hi\n", r)
     data = rnd.randbytes(2_000_000); r = run([*MRG, "lab", "cat"], data); check("2 MB there and back", r[1] == data, (r[0], len(r[1]), r[2]))

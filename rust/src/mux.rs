@@ -16,6 +16,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 const WINDOW: usize = 16 << 20;
 /// How much is read ahead of what the link takes.
 const AHEAD: usize = 1 << 20;
+/// How many connections may be in the making at once. Each takes a thread.
+const CONNECTING: usize = 512;
 
 // Kinds of frame. The first three hold a message that may span frames: more:u8, bytes.
 const M_OPEN: u8 = 1; // id, then what to open
@@ -80,6 +82,10 @@ struct Chan {
     inq: Queue,
     in_eof: bool,
     write_done: bool,
+    /// Whether the other end knows that `write_done`, and whether it is as far itself. A stream is
+    /// over once nobody writes any more: until then, what one of us sent may still be on its way.
+    told_done: bool,
+    peer_done: bool,
     eaten: usize,
     /// Bytes to send as they are because compressing them did not help lately.
     plain: usize,
@@ -88,7 +94,7 @@ struct Chan {
 }
 impl Chan {
     fn new(r: i32, w: i32, wait: Wait) -> Chan {
-        Chan { r, w, own: true, wait, out: Queue::default(), credit: WINDOW, read_done: false, eof_sent: false, inq: Queue::default(), in_eof: false, write_done: false, eaten: 0, plain: 0, dull: 0, forward: true }
+        Chan { r, w, own: true, wait, out: Queue::default(), credit: WINDOW, read_done: false, eof_sent: false, inq: Queue::default(), in_eof: false, write_done: false, told_done: false, peer_done: false, eaten: 0, plain: 0, dull: 0, forward: true }
     }
     fn finish_write(&mut self) {
         if !self.write_done {
@@ -107,8 +113,13 @@ impl Chan {
     fn finish_read(&mut self) {
         if !self.read_done {
             self.read_done = true;
-            if self.own && self.r >= 0 && self.w == self.r {
-                unsafe { shutdown(self.r, SHUT_RD) };
+            if self.own && self.r >= 0 {
+                if self.w == self.r {
+                    unsafe { shutdown(self.r, SHUT_RD) };
+                } else {
+                    unsafe { close(self.r) };
+                    self.r = -1;
+                }
             }
         }
     }
@@ -132,24 +143,49 @@ enum Accept {
     Agent,
     X11,
 }
-struct Listener {
+pub struct Listener {
     fds: Vec<i32>,
+    /// Which file a socket is, so that only our own is ever removed.
+    file: Option<(u64, u64)>,
     on: End,
     to: Accept,
     wide: bool,
+    unlink: bool,
     mask: u32,
     /// Closed while the client is out of reach, so that nothing waits in vain.
     away: bool,
 }
 impl Listener {
+    fn new(on: End, to: Accept, wide: bool, unlink: bool, mask: u32) -> Result<Listener, String> {
+        let mut l = Listener { fds: vec![], file: None, on, to, wide, unlink, mask, away: false };
+        l.open()?;
+        Ok(l)
+    }
+    fn open(&mut self) -> Result<(), String> {
+        let (fds, port) = listen_on(&self.on, self.wide, self.unlink, self.mask)?;
+        self.fds = fds;
+        match &mut self.on {
+            End::Unix(p) => self.file = file_id(p),
+            End::Tcp(_, p) => *p = port, // the same one next time
+            End::Socks => {}
+        }
+        Ok(())
+    }
     fn close(&mut self) {
         for fd in self.fds.drain(..) {
             unsafe { close(fd) };
         }
         if let End::Unix(p) = &self.on {
-            let _ = std::fs::remove_file(p);
+            if self.file.is_some() && file_id(p) == self.file {
+                let _ = std::fs::remove_file(p);
+            }
+            self.file = None;
         }
     }
+}
+fn file_id(p: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
 }
 impl Drop for Listener {
     fn drop(&mut self) {
@@ -211,10 +247,77 @@ fn listen_on(on: &End, wide: bool, unlink: bool, mask: u32) -> Result<(Vec<i32>,
     Ok((v, got))
 }
 
-fn connect(to: &End) -> Result<i32, String> {
+/// Opens the local listeners of ssh -L and -D. Also returns what went wrong.
+pub fn listen_here(wanted: Vec<(End, End)>, wide: bool, unlink: bool, mask: u32) -> (Vec<Listener>, Vec<String>) {
+    let (mut v, mut bad) = (vec![], vec![]);
+    for (on, to) in wanted {
+        let name = on.to_string();
+        match Listener::new(on, Accept::To(to), wide, unlink, mask) {
+            Ok(l) => v.push(l),
+            Err(e) => bad.push(format!("cannot listen on {name}: {e}")),
+        }
+    }
+    (v, bad)
+}
+
+/// Tells an agent that what follows comes from another machine, just as ssh does. It then refuses to
+/// load anything for that machine, and to use keys that were limited to certain hosts. Those limits
+/// can't be checked here: the agent would need the server's host key to sign for this connection.
+fn bind_agent(s: &mut UnixStream) -> std::io::Result<()> {
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::io::{Read, Write};
+    let (mut seed, mut session) = ([0; 32], [0; 32]);
+    random(&mut seed);
+    random(&mut session);
+    let key = SigningKey::from_bytes(&seed);
+    let put = |o: &mut Vec<u8>, b: &[u8]| {
+        o.extend((b.len() as u32).to_be_bytes());
+        o.extend(b);
+    };
+    let typed = |b: &[u8]| {
+        let mut o = vec![];
+        put(&mut o, b"ssh-ed25519");
+        put(&mut o, b);
+        o
+    };
+    let mut m = vec![27]; // SSH_AGENTC_EXTENSION
+    put(&mut m, b"session-bind@openssh.com");
+    put(&mut m, &typed(key.verifying_key().as_bytes()));
+    put(&mut m, &session);
+    put(&mut m, &typed(&key.sign(&session).to_bytes()));
+    m.push(1); // the connection is forwarded
+    let mut all = vec![];
+    put(&mut all, &m);
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    s.write_all(&all)?;
+    let mut n = [0; 4];
+    s.read_exact(&mut n)?;
+    // Agents without such limits answer that they don't know this, which is fine.
+    std::io::copy(&mut s.take(u32::from_be_bytes(n) as u64), &mut std::io::sink())?;
+    Ok(())
+}
+
+/// Whether PermitRemoteOpen lets a program on the server have us connect there.
+fn permitted(list: &str, to: &End) -> bool {
+    let End::Tcp(Some(host), port) = to else { return false };
+    let fits = |w: &str| {
+        let Some((h, p)) = w.rsplit_once(':') else { return false };
+        let h = h.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(h);
+        (h == "*" || h == host) && (p == "*" || p == port.to_string())
+    };
+    matches!(list, "" | "any") || list.split_whitespace().any(fits)
+}
+
+fn connect(to: &End, agent: bool) -> Result<i32, String> {
     let e = |e: std::io::Error| e.to_string();
     let fd = match to {
-        End::Unix(p) => UnixStream::connect(p).map_err(e)?.into_raw_fd(),
+        End::Unix(p) => {
+            let mut s = UnixStream::connect(p).map_err(e)?;
+            if agent {
+                bind_agent(&mut s).map_err(e)?;
+            }
+            s.into_raw_fd()
+        }
         End::Tcp(h, p) => {
             let s = TcpStream::connect((h.as_deref().unwrap_or("localhost"), *p)).map_err(e)?;
             let _ = s.set_nodelay(true);
@@ -374,6 +477,9 @@ pub struct Mux {
     // client
     remotes: Vec<Remote>,
     asked: usize,
+    connecting: usize,
+    /// PermitRemoteOpen.
+    pub permit: String,
     pub agent: Option<String>,
     pub x11: Option<X11>,
     main: Vec<u64>,
@@ -420,6 +526,8 @@ impl Mux {
             raw: vec![],
             remotes: vec![],
             asked: 0,
+            connecting: 0,
+            permit: String::new(),
             agent: None,
             x11: None,
             main: vec![],
@@ -469,14 +577,19 @@ impl Mux {
         m.extend_from_slice(what);
         self.message(M_OPEN, &m);
     }
-    fn connect(&mut self, id: u64, to: End) {
+    fn connect(&mut self, id: u64, to: End, agent: bool) {
         let (tell, wake) = (self.tell.clone(), self.wake[1]);
-        std::thread::spawn(move || {
-            let r = connect(&to);
+        let work = move || {
+            let r = connect(&to, agent);
             if tell.send((id, r)).is_ok() {
                 write_fd(wake, &[1]);
             }
-        });
+        };
+        if self.connecting < CONNECTING && std::thread::Builder::new().spawn(work).is_ok() {
+            self.connecting += 1;
+        } else {
+            self.refuse(id, "too many connections at once");
+        }
     }
 
     // ---- the client's requests ---------------------------------------------------------------
@@ -500,11 +613,30 @@ impl Mux {
     pub fn requested(&mut self, m: &[u8], now: u64) {
         self.on_open(m, now);
     }
-    /// Joins our standard input and output to the address that `connect_request` asks for.
+    /// Joins `input` and `output`, which are closed at the end, to the address that `connect_request`
+    /// asks for.
     pub fn stdio(&mut self, input: i32, output: i32) {
         let mut c = Chan::new(input, output, Wait::No);
-        (c.own, c.forward) = (false, false);
+        c.forward = false;
         self.main = vec![self.add(c)];
+    }
+    /// Input for the command that comes from us rather than from a descriptor.
+    pub fn type_in(&mut self, b: &[u8]) {
+        if let Some(c) = self.typed() {
+            c.out.push(b);
+        }
+    }
+    /// Whether to go on with `type_in`.
+    pub fn hungry(&mut self) -> bool {
+        self.typed().map_or(false, |c| c.out.len() < AHEAD)
+    }
+    pub fn end_input(&mut self) {
+        if let Some(c) = self.typed() {
+            c.read_done = true;
+        }
+    }
+    fn typed(&mut self) -> Option<&mut Chan> {
+        self.chans.get_mut(self.main.first()?).filter(|c| !c.read_done)
     }
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let mut m = vec![C_SIZE];
@@ -513,17 +645,9 @@ impl Mux {
         }
         self.message(M_CTL, &m);
     }
-    /// ssh -L and -D.
-    pub fn listen(&mut self, on: &End, to: &End, wide: bool, unlink: bool, mask: u32) {
-        match listen_on(on, wide, unlink, mask) {
-            Ok((fds, _)) => self.listeners.push(Listener { fds, on: on.clone(), to: Accept::To(to.clone()), wide, mask, away: false }),
-            Err(e) => {
-                self.log.push(format!("cannot listen on {on}: {e}"));
-                if self.strict {
-                    self.fatal = Some("Could not request local forwarding.".into());
-                }
-            }
-        }
+    /// ssh -L and -D, from `listen_here`.
+    pub fn listen(&mut self, mut l: Vec<Listener>) {
+        self.listeners.append(&mut l);
     }
     /// ssh -R.
     pub fn listen_there(&mut self, on: &End, to: &End, unlink: bool, mask: u32) {
@@ -550,25 +674,29 @@ impl Mux {
     pub fn forwards(&self) -> usize {
         self.chans.values().filter(|c| c.forward).count()
     }
-    /// Whether the command, or the connection of -W, is over and all it wrote has been passed on.
+    /// Whether the command is over and all it wrote has been passed on. For the connection of -W,
+    /// whether that is over in both directions.
     pub fn over(&self) -> bool {
-        !self.main.is_empty() && self.main.iter().all(|id| self.chans.get(id).map_or(true, |c| c.write_done)) && (self.exit.is_some() || self.main.len() == 1)
+        match self.main[..] {
+            [] => false,
+            [id] => !self.chans.contains_key(&id),
+            _ => self.exit.is_some() && self.main.iter().all(|id| self.chans.get(id).map_or(true, |c| c.write_done)),
+        }
     }
 
     // ---- the server's side -------------------------------------------------------------------
 
     pub fn listen_agent(&mut self, path: &str) -> Result<(), String> {
         let on = End::Unix(path.into());
-        let (fds, _) = listen_on(&on, false, true, 0o177)?;
-        self.listeners.push(Listener { fds, on, to: Accept::Agent, wide: false, mask: 0o177, away: false });
+        self.listeners.push(Listener::new(on, Accept::Agent, false, true, 0o177)?);
         Ok(())
     }
     /// Listens for X11 clients on the first free display; returns its number.
     pub fn listen_x11(&mut self) -> Option<u16> {
         for n in 10..1000 {
             let on = End::Tcp(None, 6000 + n);
-            if let Ok((fds, _)) = listen_on(&on, false, false, 0) {
-                self.listeners.push(Listener { fds, on, to: Accept::X11, wide: false, mask: 0, away: false });
+            if let Ok(l) = Listener::new(on, Accept::X11, false, false, 0) {
+                self.listeners.push(l);
                 return Some(n);
             }
         }
@@ -581,10 +709,7 @@ impl Mux {
                 l.close();
                 l.away = true;
             } else if !away && l.away {
-                if let Ok((fds, _)) = listen_on(&l.on, l.wide, true, l.mask) {
-                    l.fds = fds;
-                    l.away = false;
-                }
+                l.away = l.open().is_err();
             }
         }
     }
@@ -610,7 +735,6 @@ impl Mux {
                 c.read_done = true;
             }
             c.finish_write();
-            self.short(M_ROOM, id, Some(0));
         }
     }
 
@@ -631,6 +755,7 @@ impl Mux {
             c.forward = false;
             self.chans.insert(id, c);
             self.short(M_EOF, err, None);
+            self.short(M_ROOM, err, Some(0));
             self.procs.insert(pid, (id, true));
             return Some(());
         }
@@ -703,6 +828,7 @@ impl Mux {
                 let n = get_varint(b, &mut at)? as usize;
                 if let Some(c) = self.chans.get_mut(&id) {
                     if n == 0 {
+                        c.peer_done = true;
                         c.finish_read();
                         c.out.clear();
                     } else {
@@ -757,7 +883,7 @@ impl Mux {
         }
         self.chans.insert(id, Chan::new(-1, -1, wait));
         if let Some(t) = to {
-            self.connect(id, t);
+            self.connect(id, t, what == O_AGENT);
         }
         Some(())
     }
@@ -789,15 +915,14 @@ impl Mux {
                 let host = Some(name.clone()).filter(|_| kind == 1 && self.wide.is_none());
                 let on = if kind == 2 { End::Unix(name) } else { End::Tcp(host, port) };
                 let wide = self.wide == Some(true);
-                let r = listen_on(&on, wide, unlink, mask);
+                let r = Listener::new(on, Accept::Forward(req), wide, unlink, mask);
                 let mut a = vec![C_LISTENING];
                 put_varint(&mut a, req);
                 match r {
-                    Ok((fds, got)) => {
+                    Ok(l) => {
                         a.push(1);
-                        put_varint(&mut a, got as u64);
-                        let on = if let End::Tcp(h, _) = on { End::Tcp(h, got) } else { on };
-                        self.listeners.push(Listener { fds, on, to: Accept::Forward(req), wide, mask, away: false });
+                        put_varint(&mut a, if let End::Tcp(_, got) = l.on { got as u64 } else { 0 });
+                        self.listeners.push(l);
                     }
                     Err(e) => {
                         a.push(0);
@@ -867,6 +992,7 @@ impl Mux {
             while let Io::N(_) = read_fd(self.wake[0], &mut [0; 64]) {}
         }
         while let Ok((id, r)) = self.done.try_recv() {
+            self.connecting -= 1;
             match (r, self.chans.get_mut(&id)) {
                 (Ok(fd), Some(c)) => {
                     cloexec(fd);
@@ -950,6 +1076,10 @@ impl Mux {
                     c.wait = if ours { Wait::Socks(true) } else { Wait::PeerSocks(true) };
                     return self.advance(id, now);
                 }
+                Socks::Go(_, _, end) if !ours && !permitted(&self.permit, &end) => {
+                    self.log.push(format!("refused a connection to {end}: not in PermitRemoteOpen"));
+                    return self.refuse(id, "not allowed");
+                }
                 Socks::Go(n, a, end) => {
                     from.eat(n);
                     to.push(&a);
@@ -959,7 +1089,7 @@ impl Mux {
                     } else {
                         c.eaten += n;
                         c.wait = Wait::Connect;
-                        self.connect(id, end);
+                        self.connect(id, end, false);
                     }
                 }
                 Socks::Bad(a) => {
@@ -985,7 +1115,7 @@ impl Mux {
                     c.inq.push(&all);
                     c.wait = Wait::Connect;
                     let d = x.display.clone();
-                    self.connect(id, d);
+                    self.connect(id, d, false);
                 }
                 _ => {
                     self.log.push("refused an X11 connection with the wrong cookie".into());
@@ -1000,9 +1130,6 @@ impl Mux {
             c.eaten += before - c.inq.len();
             if !ok {
                 c.finish_write();
-                if !c.in_eof {
-                    self.short(M_ROOM, id, Some(0));
-                }
             }
         }
         let Some(c) = self.chans.get_mut(&id) else { return };
@@ -1059,17 +1186,24 @@ impl Mux {
             c.credit -= m;
             self.link.push(kind, b);
         }
-        let mut ended = vec![];
+        let (mut ended, mut done) = (vec![], vec![]);
         for (id, c) in &mut self.chans {
             if c.read_done && c.out.is_empty() && !c.eof_sent && !matches!(c.wait, Wait::Socks(_)) {
                 c.eof_sent = true;
                 ended.push(*id);
             }
+            if c.write_done && !c.told_done {
+                c.told_done = true;
+                done.push(*id);
+            }
         }
         for id in ended {
             self.short(M_EOF, id, None);
         }
-        self.chans.retain(|_, c| !(c.eof_sent && c.write_done));
+        for id in done {
+            self.short(M_ROOM, id, Some(0));
+        }
+        self.chans.retain(|_, c| !(c.eof_sent && c.told_done && c.peer_done));
         send(&mut self.link, now);
     }
 }
@@ -1105,6 +1239,14 @@ fn spawn_piped(prog: &str, argv: &[String]) -> Option<(i32, i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permitted_addresses() {
+        let to = |h: &str, p| End::Tcp(Some(h.into()), p);
+        let list = "a:1 [::1]:* *:5";
+        assert!(permitted(list, &to("a", 1)) && permitted(list, &to("::1", 9)) && permitted(list, &to("x", 5)));
+        assert!(!permitted(list, &to("a", 2)) && !permitted(list, &to("b", 1)));
+        assert!(permitted("any", &to("a", 2)) && !permitted("none", &to("a", 2)));
+    }
     #[test]
     fn socks_requests() {
         let go = |b: &[u8], g| match socks(b, g) {

@@ -162,7 +162,10 @@ pub fn parse(v: &[String], verb: &str, strict: bool) -> Opts {
             if names.is_empty() && i < v.len() {
                 names.push(v[i].clone());
                 i += 1;
-                continue;
+                if wanted == 2 && i < v.len() {
+                    names.push(v[i].clone());
+                    i += 1;
+                }
             }
             break;
         }
@@ -248,11 +251,12 @@ pub fn parse(v: &[String], verb: &str, strict: bool) -> Opts {
     let mut plain = words(&|_| true);
     if "OQVGwM".chars().any(|c| has(c)) {
         // Queries, tunnel devices and connection sharing are ssh's own business.
-        exec(&[ssh, plain, names, command.into_iter().collect()].concat());
+        let end = if names.is_empty() { vec![] } else { vec!["--".to_string()] };
+        exec(&[ssh, plain, end, names, command.into_iter().collect()].concat());
     }
     let Some(host) = names.first().cloned() else { die("no host given") };
 
-    let out = Command::new(&ssh[0]).args(&ssh[1..]).args(words(&|c| !"fsW".contains(c))).args(["-G", "--", &host]).stdin(Stdio::null()).output();
+    let out = Command::new(&ssh[0]).args(&ssh[1..]).args(words(&|c| !"fs".contains(c))).args(["-G", "--", &host]).stdin(Stdio::null()).output();
     let conf = match out {
         Ok(o) if o.status.success() => Conf::parse(&String::from_utf8_lossy(&o.stdout)),
         Ok(o) if !custom => {
@@ -366,6 +370,10 @@ pub fn use_plain(o: &Opts) -> ! {
     if o.kind == Kind::Terminal && !o.quiet {
         eprintln!("mrg: {} does not have mrg, so this is plain ssh. To add it: mrg install {}", o.host, quote_word(&o.host));
     }
+    only_ssh(o)
+}
+/// The same without a word, for what only ssh can do.
+pub fn only_ssh(o: &Opts) -> ! {
     exec(&[o.ssh.clone(), o.plain.clone()].concat())
 }
 fn quote_word(s: &str) -> String {
