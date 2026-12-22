@@ -67,6 +67,7 @@ fn server_main(v: &[String]) -> ! {
             "--terminal" => a.terminal = true,
             "--streams" => a.mux = true,
             "--agent" => a.agent = true,
+            "--hold" => a.hold = true,
             "--aes" => a.aes = true,
             s if !s.starts_with("--") => names.push(s.to_string()),
             s => {

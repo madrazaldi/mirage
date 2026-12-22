@@ -59,6 +59,8 @@ fn get_u16(b: &[u8], at: &mut usize) -> Option<u16> {
 /// What a stream is waiting for before its bytes simply pass through.
 enum Wait {
     No,
+    /// Our own first stream, until its request is sent. Nothing may go ahead of that.
+    Request,
     /// A connection being made by a thread.
     Connect,
     /// The program at our end says where to connect (ssh -D). True once it has been greeted.
@@ -87,6 +89,10 @@ struct Chan {
     told_done: bool,
     peer_done: bool,
     eaten: usize,
+    /// Whether `r` and `w` are the same socket, so that closing one says nothing to the other end.
+    joint: bool,
+    /// The flags that `w` had when we got it.
+    flags: Option<i32>,
     /// Bytes to send as they are because compressing them did not help lately.
     plain: usize,
     dull: u32,
@@ -94,12 +100,21 @@ struct Chan {
 }
 impl Chan {
     fn new(r: i32, w: i32, wait: Wait) -> Chan {
-        Chan { r, w, own: true, wait, out: Queue::default(), credit: WINDOW, read_done: false, eof_sent: false, inq: Queue::default(), in_eof: false, write_done: false, told_done: false, peer_done: false, eaten: 0, plain: 0, dull: 0, forward: true }
+        Chan { r, w, own: true, wait, out: Queue::default(), credit: WINDOW, read_done: false, eof_sent: false, inq: Queue::default(), in_eof: false, write_done: false, told_done: false, peer_done: false, eaten: 0, joint: false, flags: None, plain: 0, dull: 0, forward: true }
+    }
+    fn restore(&mut self) {
+        if let Some(f) = self.flags.take() {
+            unsafe { fcntl(self.w, F_SETFL, f) };
+        }
     }
     fn finish_write(&mut self) {
         if !self.write_done {
             self.write_done = true;
             self.inq.clear();
+            self.restore();
+            if self.joint {
+                unsafe { shutdown(self.w, SHUT_WR) };
+            }
             if self.own && self.w >= 0 {
                 if self.w == self.r {
                     unsafe { shutdown(self.w, SHUT_WR) };
@@ -126,6 +141,7 @@ impl Chan {
 }
 impl Drop for Chan {
     fn drop(&mut self) {
+        self.restore();
         if self.own {
             for fd in [self.r, if self.w == self.r { -1 } else { self.w }] {
                 if fd >= 0 {
@@ -182,6 +198,11 @@ impl Listener {
             self.file = None;
         }
     }
+}
+fn fd_id(fd: i32) -> (u64, u64) {
+    let mut st: stat = unsafe { std::mem::zeroed() };
+    unsafe { fstat(fd, &mut st) };
+    (st.st_dev as u64, st.st_ino as u64)
 }
 fn file_id(p: &str) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -605,8 +626,22 @@ impl Mux {
         let err = self.add(e);
         self.main = vec![id, err];
     }
-    /// Sends a request that was too long to go along with the login.
+    /// Puts these flags back on an output of `exec` or `stdio` when it is done.
+    pub fn restore(&mut self, output: i32, flags: i32) {
+        self.chans.values_mut().filter(|c| c.w == output).for_each(|c| c.flags = Some(flags));
+    }
+    /// Leaves the main stream alone until `request`.
+    pub fn hold(&mut self) {
+        self.wait_main(|| Wait::Request);
+    }
+    fn wait_main(&mut self, w: impl Fn() -> Wait) {
+        for id in &self.main {
+            self.chans.get_mut(id).map(|c| c.wait = w());
+        }
+    }
+    /// Sends a request that did not go along with the login.
     pub fn request(&mut self, m: &[u8]) {
+        self.wait_main(|| Wait::No);
         self.message(M_OPEN, m);
     }
     /// Acts on the request that came with the login.
@@ -618,6 +653,7 @@ impl Mux {
     pub fn stdio(&mut self, input: i32, output: i32) {
         let mut c = Chan::new(input, output, Wait::No);
         c.forward = false;
+        c.joint = fd_id(input) == fd_id(output);
         self.main = vec![self.add(c)];
     }
     /// Input for the command that comes from us rather than from a descriptor.
@@ -628,7 +664,7 @@ impl Mux {
     }
     /// Whether to go on with `type_in`.
     pub fn hungry(&mut self) -> bool {
-        self.typed().map_or(false, |c| c.out.len() < AHEAD)
+        self.typed().map_or(false, |c| c.out.len() < AHEAD && !matches!(c.wait, Wait::Request))
     }
     pub fn end_input(&mut self) {
         if let Some(c) = self.typed() {
@@ -750,7 +786,7 @@ impl Mux {
         let argv = if flags & 3 != 0 { vec![base, "-c".into(), command] } else { vec![format!("-{base}")] };
         if flags & 4 != 0 {
             let env = [("TERM".to_string(), self.term.clone())];
-            let (pid, fd) = spawn_pty(cols.clamp(2, 2000), rows.clamp(2, 1000), &shell, &argv, &env, &[])?;
+            let (pid, fd) = spawn_pty(cols.clamp(2, 2000), rows.clamp(2, 1000), &shell, &argv, &env, None)?;
             let mut c = Chan::new(fd, fd, Wait::No);
             c.forward = false;
             self.chans.insert(id, c);
@@ -974,7 +1010,7 @@ impl Mux {
         self.accepting = f.len() - self.base - 1;
         self.polled.clear();
         for (id, c) in &self.chans {
-            if c.r >= 0 && !c.read_done && c.out.len() < AHEAD {
+            if c.r >= 0 && !c.read_done && c.out.len() < AHEAD && !matches!(c.wait, Wait::Request) {
                 f.push(pfd(c.r, POLLIN));
                 self.polled.push((*id, true));
             }

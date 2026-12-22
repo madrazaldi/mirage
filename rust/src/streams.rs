@@ -223,9 +223,6 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
     if cli::known_plain(&o) && !attach {
         cli::use_plain(&o);
     }
-    if o.kind == Kind::Terminal && o.command.is_some() && !attach && o.conf.on("exitonforwardfailure") && !o.conf.forwards("remoteforward").is_empty() {
-        cli::only_ssh(&o); // it alone can hold the command back until the forwardings are there
-    }
     let mut back = o.background.then(Background::fork);
     let o = Rc::new(o);
     let terminal = o.kind == Kind::Terminal;
@@ -238,6 +235,8 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
         bad.iter().for_each(|e| eprintln!("mrg: {e}"));
         return Err("Could not request local forwarding.".into());
     }
+    // The shell or command at a terminal starts with the login too, unless it has to wait for these.
+    let held = terminal && !attach && strict && !o.conf.forwards("remoteforward").is_empty();
     let agent = agent(&o);
     let x = if o.conf.on("forwardx11") {
         x11(&o).map_err(|e| (!o.quiet).then(|| eprintln!("mrg: no X11 forwarding: {e}"))).ok()
@@ -254,7 +253,7 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
         a += "start";
     }
     a += &client::describe(&o, cols, rows);
-    for (on, f) in [(terminal, " --terminal"), (mux, " --streams"), (agent.is_some(), " --agent")] {
+    for (on, f) in [(terminal, " --terminal"), (mux, " --streams"), (agent.is_some(), " --agent"), (held, " --hold")] {
         if on {
             a += f;
         }
@@ -307,7 +306,7 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
     }
     let now = now();
     let (lanes, aes, cookie) = (start.lanes.clone(), start.aes, start.cookie.clone());
-    let info = StartInfo { lanes: lanes.clone(), aes };
+    let info = StartInfo { lanes: lanes.clone(), aes, held };
     let host = Host::new(o.clone(), start, now);
     let mut side = None;
     if mux {
@@ -333,6 +332,8 @@ pub fn run(o: Opts, attach: bool) -> Result<i32, String> {
 pub struct StartInfo {
     pub lanes: Vec<(u16, [u8; 32])>,
     pub aes: bool,
+    /// Whether the program waits for a K_GO.
+    pub held: bool,
 }
 
 /// Watches for `~.` when the remote side has a terminal, so that it is possible to leave.
@@ -368,7 +369,6 @@ impl Escape {
 fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<u8>) -> Result<i32, String> {
     let sig = signals(&[SIGINT, SIGTERM, SIGHUP, SIGWINCH, SIGQUIT]);
     let mut tio = None;
-    let mut undo = vec![];
     let null = || unsafe { open(c"/dev/null".as_ptr(), O_RDWR | O_CLOEXEC) };
     let mut keys = None;
     if o.kind != Kind::Nothing {
@@ -377,16 +377,15 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
         // us must see the end of what comes, although we may go on sending.
         let joined = matches!(o.kind, Kind::Connect(_));
         let own = back.is_some() || joined;
-        let mut std = |fd| {
+        let std = |fd| {
             let d = if own { unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3) } } else { fd };
             let p = private(d, O_WRONLY);
             if own && p.0 != d {
                 unsafe { close(d) };
             }
-            undo.extend(p.1.filter(|_| !own));
-            p.0
+            p
         };
-        let output = std(1);
+        let ((output, old), mut old_e) = (std(1), None);
         if joined {
             unsafe {
                 input = fcntl(input, F_DUPFD_CLOEXEC, 3);
@@ -406,7 +405,12 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
             }
         }
         if !joined {
-            s.mux.exec(input, output, std(2), own);
+            let (error, old) = std(2);
+            s.mux.exec(input, output, error, own);
+            old_e = old;
+        }
+        for (fd, flags) in old.into_iter().chain(old_e) {
+            s.mux.restore(fd, flags);
         }
     }
     let every = o.conf.number("serveraliveinterval") * 1_000_000;
@@ -414,7 +418,10 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
     if every > 0 {
         s.path.ping_every = every;
     }
-    let mut told = false;
+    if !ask.is_empty() {
+        s.mux.hold();
+    }
+    let (mut told, mut stopped) = (false, false);
     let code = loop {
         // With ExitOnForwardFailure, nothing may run before all forwardings are there.
         if !ask.is_empty() && (s.mux.ready() || !s.mux.strict) {
@@ -427,6 +434,7 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
             let mut b = [0; 16];
             let Io::N(n) = read_fd(sig, &mut b) else { continue };
             if b[..n].iter().any(|x| *x as i32 != SIGWINCH) {
+                stopped = true;
                 break Ok(255);
             }
             if tio.is_some() {
@@ -478,10 +486,7 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
     if let Some(t) = &tio {
         unsafe { tcsetattr(0, TCSADRAIN, t) };
     }
-    for (fd, flags) in undo {
-        unsafe { fcntl(fd, F_SETFL, flags) };
-    }
-    if code.is_ok() && code != Ok(255) {
+    if code.is_ok() && !stopped {
         for x in [SIGINT, SIGTERM, SIGHUP] {
             unsafe { signal(x, SIG_DFL) };
         }

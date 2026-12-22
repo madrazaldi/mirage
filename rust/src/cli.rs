@@ -370,10 +370,6 @@ pub fn use_plain(o: &Opts) -> ! {
     if o.kind == Kind::Terminal && !o.quiet {
         eprintln!("mrg: {} does not have mrg, so this is plain ssh. To add it: mrg install {}", o.host, quote_word(&o.host));
     }
-    only_ssh(o)
-}
-/// The same without a word, for what only ssh can do.
-pub fn only_ssh(o: &Opts) -> ! {
     exec(&[o.ssh.clone(), o.plain.clone()].concat())
 }
 fn quote_word(s: &str) -> String {

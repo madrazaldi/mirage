@@ -191,7 +191,7 @@ elif case == "agent":
 elif case == "limits":     # what the user's settings forbid stays forbidden
     e = dict(os.environ); out = run(["ssh-agent", "-a", f"{L}/agent"])[1].decode(); e["SSH_AUTH_SOCK"] = f"{L}/agent"; pid = re.search(r"PID=(\d+)", out)[1]
     run([*SSH, "lab", "true"]); open(f"{L}/kh2", "w").write(open(f"{L}/kh").read().replace("[10.9.0.2]:2222", "lab"))
-    run(["ssh-keygen", "-qN", "", "-f", f"{L}/limited"]); r = run(["ssh-add", "-q", "-h", "lab", "-H", f"{L}/kh2", f"{L}/limited"], env=e); here = run(["ssh-add", "-l"], env=e)[1]; check("(a key for one host only)", here, r)
+    run(["ssh-keygen", "-qN", "", "-f", f"{L}/limited"]); r = run(["ssh-add", "-q", "-h", "lab", "-H", f"{L}/kh2", f"{L}/limited"], env=e); here = run(["ssh-add", "-l"], env=e)[1]; check("(a key for one host only)", r[0] == 0 and b"SHA256" in here, r)
     r = run([*MRG, "-A", "lab", "ssh-add -l"], env=e); check("cannot be used by that host through -A", r[1] == b"The agent has no identities.\n", r)
     run(["ssh-add", "-q", f"{L}/id"], env=e); same("others can", ["-A", "-o", f"IdentityAgent={L}/agent", "lab", "ssh-add -l"])
     r = run([*MRG, "-A", "-o", "IdentityAgent=none", "lab", "ssh-add -l"], env=e); check("IdentityAgent none", b"SHA256" not in r[1] and r[0] == 2, r)
@@ -206,6 +206,10 @@ elif case == "limits":     # what the user's settings forbid stays forbidden
         for how in ([], ["-tt"]):
             r = run([*MRG, *how, "-o", "ExitOnForwardFailure=yes", k, f, "lab", f"touch {L}/ran"]); time.sleep(0.2); check(f"ExitOnForwardFailure, {k} {' '.join(how)}: nothing runs", r[0] == 255 and not os.path.exists(f"{L}/ran"), r)
     t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9040:localhost:1", "lab", f"touch {L}/ran"]); t.pump(5); check("nor at a terminal", t.dead and not os.path.exists(f"{L}/ran"), t.text())
+    t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9040:localhost:1", "lab", f"touch {L}/ran; sleep 9"]); t.pump(5); check("nor in a program that would stay", t.dead and not os.path.exists(f"{L}/ran"), t.text())
+    t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9040:localhost:1", "lab"]); t.pump(5); check("nor does a shell start", t.dead and "$" not in t.text() and ">" not in t.text() and "Could not request" in t.text(), t.text()); r = run([*SSH, "lab", f"{BIN['rust']} server ls"]); check("and none is left behind", r[0] == 0 and b"no sessions" in r[1].lower() + r[2].lower(), r)
+    t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9042:localhost:1", "lab", "echo here we go; read x; echo $x$x"]); t.pump(6, lambda: "here we go" in t.text()); t.write(b"ab\r"); check("but one does if all is well", t.pump(3, lambda: "abab" in t.text()), t.text())
+    r = run([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9043:localhost:1", "lab", "timeout 3 wc -c"], b"abc"); check("and a command gets its input", r[:2] == (0, b"3\n"), r)
     r = run([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9041:localhost:1", "-L", "8041:localhost:1", "lab", "echo ran"]); check("but it does if all is well", r == (0, b"ran\n", b""), r)
     f = f"{L}/taken"; open(f, "w").write("mine"); r = run([*MRG, "-R", f"{f}:localhost:7100", "lab", "echo"]); check("a file in the way of -R stays", open(f).read() == "mine" and b"failed" in r[2], r)
     f = f"{L}/sock"; p = bg([*MRG, "-N", "-R", f"{f}:localhost:7100", "lab"]); until(lambda: os.path.exists(f)); os.unlink(f); open(f, "w").write("mine"); p.terminate(); p.wait(); time.sleep(1); check("so does one put there later", os.path.exists(f) and open(f).read() == "mine")
@@ -213,7 +217,7 @@ elif case == "ends":       # nothing is lost when one side is done before the ot
     big = rnd.randbytes(6_000_000); md5 = hashlib.md5(big).hexdigest()
     open(f"{L}/sink.py", "w").write("""import socket,hashlib,time,sys
 s=socket.socket(); s.setsockopt(1,2,1); s.bind(('127.0.0.1',7002)); s.listen(5); print('up',flush=True)
-for i in range(3):
+for i in range(4):
     c=s.accept()[0]; c.shutdown(1); h=hashlib.md5()
     while (d:=c.recv(65536)): h.update(d); time.sleep(0.005)
     open(sys.argv[1]+str(i),'w').write(h.hexdigest())
@@ -222,12 +226,14 @@ for i in range(3):
     got = lambda i: until(lambda: open(f"{L}/sum{i}").read(), 8)
     p = bg([*MRG, "-L", "8001:localhost:7002", "lab", "sleep 0.6"]); s = until(lambda: socket.create_connection(("127.0.0.1", 8001), 3)); check("the far side closes first", s.recv(9) == b""); time.sleep(1); s.sendall(big); s.close()
     check("an upload after the end of the command arrives", got(0) == md5); check("which then ends", p.wait(8) == 0)
+    p = bg([*MRG, "-L", "8001:localhost:7002", "lab", "sleep 0.6; exit 255"]); s = until(lambda: socket.create_connection(("127.0.0.1", 8001), 3)); s.recv(9); time.sleep(1); s.sendall(big); s.close(); check("whatever the status of the command", got(1) == md5 and p.wait(8) == 255)
     p = subprocess.Popen([*MRG, "-W", "localhost:7002", "lab"], stdin=subprocess.PIPE, stdout=subprocess.PIPE); a = time.monotonic(); r = p.stdout.read(); check("-W passes on the end of the output", r == b"" and time.monotonic() - a < 5)
     try: p.stdin.write(big); p.stdin.close()
     except OSError as e: print(e)
-    check("and still takes input", got(1) == md5); check("and ends", p.wait(8) == 0)
+    check("and still takes input", got(2) == md5); check("and ends", p.wait(8) == 0)
     far(7001); p = subprocess.Popen([*MRG, "-L", "8030:localhost:7001", "-W", "localhost:7001", "lab"], stdin=subprocess.PIPE, stdout=subprocess.PIPE); p.stdin.write(b"x"); p.stdin.flush(); r = p.stdout.read(1)
     check("-W forwards nothing else, as in ssh", r == b"X" and b":8030" not in run(["ss", "-Hltn"])[1], r); p.stdin.close(); p.wait(8)
+    a, b = socket.socketpair(); a.settimeout(5); p = subprocess.Popen([*MRG, "-W", "localhost:7002", "lab"], stdin=b, stdout=b, stderr=subprocess.DEVNULL); r = until(lambda: a.recv(9) == b""); check("-W on a single socket, too", r); a.sendall(big); a.close(); check("with input after that", got(3) == md5 and p.wait(8) == 0); check("the socket is left as it was", b.getblocking() and not fcntl.fcntl(b, fcntl.F_GETFL) & os.O_NONBLOCK); b.close()
     same("-- before the host", ["--", "lab", "-x", "y"], norm=lambda r: r[0]); same("options of the command stay its own", ["--", "lab", "echo", "-T", "-n"])
     ok = 0
     for i in range(8):

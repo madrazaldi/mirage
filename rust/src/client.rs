@@ -411,7 +411,9 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
     let mut dec = Decoder::new();
     let mut inp = Input { enc: Encoder::new(), motion: None, motion_at: 0, paste: false, line_start: true, escape: o.escape, tilde: false, act: None, hide: o.hide_typing, held: vec![], tick: 0, chaff_until: 0 };
     let mut code: Option<Result<i32, String>> = None;
+    let mut lost = false; // our own terminal went away
     l.push(K_SIZE, size_frame(cols, rows));
+    let mut held = start.held;
     s.ask_cursor();
     s.flush();
     let mut buf = vec![0u8; 65536];
@@ -461,7 +463,7 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
                     } else {
                         // The terminal is gone. The server keeps the session only if it is busy.
                         l.push(K_HANGUP, vec![]);
-                        code = Some(Ok(129));
+                        (code, lost) = (Some(Ok(129)), true);
                     }
                 }
             }
@@ -521,7 +523,7 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
                 Io::Again => {}
                 Io::Closed => {
                     l.push(K_HANGUP, vec![]);
-                    code = Some(Ok(129));
+                    (code, lost) = (Some(Ok(129)), true);
                 }
             }
         }
@@ -614,11 +616,18 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
         path.send(&mut l, now);
         if let Some(x) = side.as_mut() {
             if let Err(e) = x.step(&f, now) {
+                if held {
+                    l.push(K_HANGUP, vec![]);
+                    code = code.or(Some(Err(e.clone())));
+                }
                 s.tell(format!("mrg: forwarding has stopped: {e}"), now);
                 side = None;
             } else if let Some(e) = x.mux.fatal.take() {
                 l.push(K_HANGUP, vec![]);
                 code = code.or(Some(Err(e)));
+            } else if held && x.mux.ready() {
+                l.push(K_GO, vec![]);
+                held = false;
             } else if !x.mux.log.is_empty() {
                 let t = x.mux.log.drain(..).collect::<Vec<_>>().join("; ");
                 s.tell(format!("mrg: {t}"), now);
@@ -642,7 +651,7 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
     }
     let end = crate::sys::now() + 400_000;
     l.force_ack();
-    let hangup = !matches!(code, Ok(c) if c != 129);
+    let hangup = lost || code.is_err();
     loop {
         now = crate::sys::now();
         s.flush();
@@ -666,7 +675,7 @@ pub fn run(o: &Opts, start: &StartInfo, mut path: Path, mut side: Option<Side>) 
     }
     if let Some(x) = side.as_mut() {
         // As with ssh, connections still open through a forwarding are not cut off.
-        if code.is_ok() && code != Ok(129) {
+        if !hangup {
             for s in [SIGHUP, SIGTERM] {
                 unsafe { signal(s, SIG_DFL) };
             }

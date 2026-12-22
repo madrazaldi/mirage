@@ -23,6 +23,8 @@ pub struct Args {
     pub mux: bool,
     pub aes: bool,
     pub agent: bool,
+    /// Whether the program waits until the client has its forwardings.
+    pub hold: bool,
     /// The screen number of the client's display.
     pub x11: Option<String>,
     pub subsystem: Option<String>,
@@ -406,6 +408,8 @@ struct Server {
     port: u16,
     pty: i32,
     pid: i32,
+    /// Where to say that the program may start, until that is done.
+    gate: Option<i32>,
     link: Link,
     peer: Option<Addr>,
     enc: Encoder,
@@ -470,6 +474,13 @@ impl Server {
         self.pending.clear();
         self.pending.push(&self.vt.repaint());
     }
+    /// Lets the program start if it was held back.
+    fn go(&mut self) {
+        if let Some(fd) = self.gate.take() {
+            write_fd(fd, &[1]);
+            unsafe { close(fd) };
+        }
+    }
     /// Switches to a fresh key and stream for a newly attached client.
     fn rekey(&mut self, aes: bool, now: u64) -> [u8; 32] {
         self.link.bye = Some(1);
@@ -483,6 +494,7 @@ impl Server {
         self.state = (255, 0);
         self.repaint();
         self.orphan = false;
+        self.go();
         key
     }
     fn pump(&mut self, now: u64) {
@@ -536,7 +548,16 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
     if a.agent {
         env.push(("SSH_AUTH_SOCK".into(), agent_path(d, &me)));
     }
-    let (pid, pty) = spawn_pty(a.size.0, a.size.1, &shell, &argv, &env, &[]).ok_or("cannot open a pseudo-terminal")?;
+    let gate = a.hold.then(|| {
+        let mut p = [0; 2];
+        unsafe { pipe(p.as_mut_ptr()) };
+        p.iter().for_each(|f| cloexec(*f));
+        p
+    });
+    let (pid, pty) = spawn_pty(a.size.0, a.size.1, &shell, &argv, &env, gate).ok_or("cannot open a pseudo-terminal")?;
+    if let Some([r, _]) = gate {
+        unsafe { close(r) };
+    }
     let sock = d.join(&me);
     let _ = std::fs::remove_file(&sock);
     let ctl = UnixListener::bind(&sock).map_err(|e| e.to_string())?;
@@ -548,6 +569,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
         port,
         pty,
         pid,
+        gate: gate.map(|g| g[1]),
         link,
         peer,
         enc: Encoder::new(),
@@ -624,6 +646,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
                         }
                     }
                     K_REDRAW => s.repaint(),
+                    K_GO => s.go(),
                     K_FILLER => s.link.uniform = true,
                     K_HANGUP => {
                         // Like ssh, closing the window ends an idle shell; running work is kept.

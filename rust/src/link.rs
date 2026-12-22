@@ -36,6 +36,9 @@ pub const K_EXIT: u8 = 4; // exit status
 pub const K_HANGUP: u8 = 5; // the client's terminal went away
 pub const K_REDRAW: u8 = 6; // the client needs the whole screen again
 pub const K_FILLER: u8 = 7; // stands in for a key that was not pressed (--hide-typing)
+/// From the client: the forwardings are there, so the program may start (--hold). There are only eight
+/// kinds; the server alone sends a K_EXIT.
+pub const K_GO: u8 = K_EXIT;
 
 /// Whether this processor has instructions for AES-GCM, which make it the faster choice.
 pub fn fast_aes() -> bool {
@@ -264,6 +267,7 @@ impl Link {
     }
     /// As `push`, for a body that stands for `raw` bytes of output.
     pub fn push_raw(&mut self, kind: u8, body: Vec<u8>, raw: usize) -> u64 {
+        assert!(kind < 8);
         debug_assert!(body.len() <= MAX_BODY);
         self.raw += raw;
         self.q.push_back(Frame { kind, body, raw, pn: 0, at: 0, sends: 0, flying: false, acked: false });

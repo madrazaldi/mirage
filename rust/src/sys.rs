@@ -206,7 +206,9 @@ pub fn set_raw(fd: i32, t: &termios) {
 }
 
 /// Starts argv on a new pseudo-terminal; returns (pid, master).
-pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(String, String)], unset: &[&str]) -> Option<(i32, i32)> {
+/// Starts a program on a terminal of its own: (pid, terminal). With a `gate`, only once a byte comes
+/// through that pipe, and never if it is closed before.
+pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(String, String)], gate: Option<[i32; 2]>) -> Option<(i32, i32)> {
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let prog = c(prog);
     let args: Vec<CString> = argv.iter().map(|a| c(a)).collect();
@@ -214,9 +216,6 @@ pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(
     ptrs.push(std::ptr::null());
     for (k, v) in env {
         std::env::set_var(k, v);
-    }
-    for k in unset {
-        std::env::remove_var(k);
     }
     unsafe {
         let mut w = winsize { ws_row: rows as u16, ws_col: cols as u16, ws_xpixel: 0, ws_ypixel: 0 };
@@ -237,6 +236,12 @@ pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(
         if pid == 0 {
             for s in [SIGPIPE, SIGHUP, SIGCHLD, SIGTERM, SIGINT] {
                 signal(s, SIG_DFL);
+            }
+            if let Some([r, w]) = gate {
+                close(w);
+                if read(r, &mut [0u8] as *mut _ as *mut c_void, 1) != 1 {
+                    _exit(255);
+                }
             }
             execvp(prog.as_ptr(), ptrs.as_ptr());
             let m = b"mrg: cannot start the shell\r\n";
