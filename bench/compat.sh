@@ -5,6 +5,7 @@ run() { [ -n "$ONLY" ] && [[ " $ONLY " != *" $1 "* ]] && return; LAB_HOOK=$5 tim
 ONLY=$*
 for c in exec streams ttys escapes files local remote background agent limits ends x11 plain; do run $c 20 0 0 & done
 run hide 20 0 0 '$C $P compat.py sniff > $LAB/sniff' &
+run goodbye 60 0 0 &
 run busy 40 0 50mbit &
 run outage 40 1 0 'sleep 4; for d in "$C:vc" "$S:vs"; do ${d%%:*} tc qdisc change dev ${d##*:} root netem delay 20ms loss 100%; done; sleep 8; for d in "$C:vc" "$S:vs"; do ${d%%:*} tc qdisc change dev ${d##*:} root netem delay 20ms loss 0%; done' &
 run silence 40 0 0 'both() { for d in "$C:vc" "$S:vs"; do ${d%%:*} tc qdisc change dev ${d##*:} root netem delay 20ms loss $1; done; }; sleep 4; both 100%; sleep 36; both 0%' &

@@ -49,12 +49,8 @@ impl Side {
     pub fn drain(&mut self) {
         while self.mux.forwards() > 0 && self.turn(-1).is_ok() {}
     }
-    /// Says goodbye, more than once because nobody waits for an answer.
     pub fn bye(&mut self) {
-        for _ in 0..3 {
-            self.mux.link.bye = Some(0);
-            self.path.send(&mut self.mux.link, now());
-        }
+        self.path.bye(&mut self.mux.link);
     }
 }
 
@@ -441,7 +437,8 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
             let Io::N(n) = read_fd(sig, &mut b) else { continue };
             if b[..n].iter().any(|x| *x as i32 != SIGWINCH) {
                 stopped = true;
-                break Ok(255);
+                // That is how forwardings alone are meant to end.
+                break Ok(if o.kind == Kind::Nothing && b[..n].contains(&(SIGTERM as u8)) { 0 } else { 255 });
             }
             if tio.is_some() {
                 let (c, r) = term_size(0);
@@ -522,10 +519,11 @@ pub fn install(o: &Opts) -> Result<i32, String> {
     };
     let home = std::env::var("HOME").unwrap_or_default();
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut tries = vec![me.with_file_name(format!("mrg-{target}")), format!("{home}/.local/share/mirage/mrg-{target}").into()];
-    if target == format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS) {
-        tries.push(me);
-    }
+    let tries = if target == format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS) {
+        vec![me]
+    } else {
+        vec![me.with_file_name(format!("mrg-{target}")), format!("{home}/.local/share/mirage/mrg-{target}").into()]
+    };
     let path = tries.iter().find(|p| p.exists()).ok_or(format!("no mrg-{target} binary found next to this one or in ~/.local/share/mirage"))?;
     let mut data = vec![];
     std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut data)).map_err(|e| e.to_string())?;
