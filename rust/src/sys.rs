@@ -24,6 +24,55 @@ pub fn get_varint(b: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
+/// Bytes added at the end and taken from the front.
+#[derive(Default)]
+pub struct Queue {
+    v: Vec<u8>,
+    at: usize,
+}
+impl Queue {
+    pub fn data(&self) -> &[u8] {
+        &self.v[self.at..]
+    }
+    pub fn len(&self) -> usize {
+        self.v.len() - self.at
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn push(&mut self, b: &[u8]) {
+        if self.at > 1 << 16 && self.at > self.v.len() / 2 {
+            self.v.drain(..self.at);
+            self.at = 0;
+        }
+        self.v.extend_from_slice(b);
+    }
+    pub fn eat(&mut self, n: usize) {
+        self.at += n;
+        if self.at >= self.v.len() {
+            self.clear();
+        }
+    }
+    pub fn clear(&mut self) {
+        self.v.clear();
+        self.at = 0;
+        if self.v.capacity() > 1 << 20 {
+            self.v = vec![];
+        }
+    }
+    /// Writes as much as `fd` takes. False once it is closed.
+    pub fn write_to(&mut self, fd: i32) -> bool {
+        while !self.is_empty() {
+            match write_fd(fd, self.data()) {
+                Io::N(n) => self.eat(n),
+                Io::Again => break,
+                Io::Closed => return false,
+            }
+        }
+        true
+    }
+}
+
 /// Monotonic microseconds.
 pub fn now() -> u64 {
     unsafe {
@@ -157,7 +206,9 @@ pub fn set_raw(fd: i32, t: &termios) {
 }
 
 /// Starts argv on a new pseudo-terminal; returns (pid, master).
-pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(String, String)], unset: &[&str]) -> Option<(i32, i32)> {
+/// Starts a program on a terminal of its own: (pid, terminal). With a `gate`, only once a byte comes
+/// through that pipe, and never if it is closed before.
+pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(String, String)], gate: Option<[i32; 2]>) -> Option<(i32, i32)> {
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let prog = c(prog);
     let args: Vec<CString> = argv.iter().map(|a| c(a)).collect();
@@ -165,9 +216,6 @@ pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(
     ptrs.push(std::ptr::null());
     for (k, v) in env {
         std::env::set_var(k, v);
-    }
-    for k in unset {
-        std::env::remove_var(k);
     }
     unsafe {
         let mut w = winsize { ws_row: rows as u16, ws_col: cols as u16, ws_xpixel: 0, ws_ypixel: 0 };
@@ -189,8 +237,14 @@ pub fn spawn_pty(cols: usize, rows: usize, prog: &str, argv: &[String], env: &[(
             for s in [SIGPIPE, SIGHUP, SIGCHLD, SIGTERM, SIGINT] {
                 signal(s, SIG_DFL);
             }
+            if let Some([r, w]) = gate {
+                close(w);
+                if read(r, &mut [0u8] as *mut _ as *mut c_void, 1) != 1 {
+                    _exit(255);
+                }
+            }
             execvp(prog.as_ptr(), ptrs.as_ptr());
-            let m = b"mirage: cannot start the shell\r\n";
+            let m = b"mrg: cannot start the shell\r\n";
             write(2, m.as_ptr() as *const c_void, m.len());
             _exit(127);
         }
@@ -257,15 +311,27 @@ impl Addr {
         unsafe { (*(&mut self.s as *mut _ as *mut sockaddr_in)).sin_port = p.to_be() }
     }
     pub fn same(&self, o: &Addr) -> bool {
-        let b = |a: &Addr| unsafe { std::slice::from_raw_parts(a as *const _ as *const u8, a.len as usize).to_vec() };
+        fn b(a: &Addr) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(a as *const _ as *const u8, a.len as usize) }
+        }
         self.len == o.len && b(self) == b(o)
+    }
+    pub fn v4(&self) -> bool {
+        unsafe { self.s.ss_family as i32 == AF_INET || (&*(&self.s as *const _ as *const sockaddr_in6)).sin6_addr.s6_addr[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255] }
     }
 }
 
 pub struct Udp {
     pub fd: i32,
     pub v6: bool,
+    /// Whether the kernel splits a batch of datagrams for us.
+    #[cfg(target_os = "linux")]
+    batches: std::cell::Cell<bool>,
 }
+#[cfg(target_os = "linux")]
+const UDP_SEGMENT: c_int = 103;
+#[cfg(target_os = "linux")]
+const UDP_GRO: c_int = 104;
 
 impl Udp {
     /// Binds the first free port in lo..=hi (0..=0 lets the kernel choose). Dual-stack if possible.
@@ -281,6 +347,11 @@ impl Udp {
                 let big: c_int = 1 << 21;
                 for o in [SO_RCVBUF, SO_SNDBUF] {
                     setsockopt(fd, SOL_SOCKET, o, &big as *const _ as *const c_void, 4);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let on: c_int = 1;
+                    setsockopt(fd, IPPROTO_UDP, UDP_GRO, &on as *const _ as *const c_void, 4);
                 }
                 if v6 {
                     let off: c_int = 0;
@@ -300,7 +371,16 @@ impl Udp {
                         a.len = size_of::<sockaddr_in>() as socklen_t;
                     }
                     if bind(fd, &a.s as *const _ as *const sockaddr, a.len) == 0 {
-                        return Some((Udp { fd, v6 }, port));
+                        // The port is at the same place for both families.
+                        getsockname(fd, &mut a.s as *mut _ as *mut sockaddr, &mut a.len);
+                        let port = u16::from_be((*(&a.s as *const _ as *const sockaddr_in)).sin_port);
+                        let udp = Udp {
+                            fd,
+                            v6,
+                            #[cfg(target_os = "linux")]
+                            batches: true.into(),
+                        };
+                        return Some((udp, port));
                     }
                 }
                 close(fd);
@@ -356,13 +436,66 @@ impl Udp {
             sendto(self.fd, d.as_ptr() as *const c_void, d.len(), 0, &a.s as *const _ as *const sockaddr, a.len);
         }
     }
-    pub fn recv(&self, b: &mut [u8]) -> Option<(usize, Addr)> {
+    /// Sends datagrams of `size` bytes each (the last may be shorter) that lie end to end in `d`.
+    pub fn send_batch(&self, a: &Addr, d: &[u8], size: usize) {
+        #[cfg(target_os = "linux")]
+        if d.len() > size && self.batches.get() {
+            unsafe {
+                let mut iov = iovec { iov_base: d.as_ptr() as *mut c_void, iov_len: d.len() };
+                let mut ctl = [0u64; 4];
+                let mut m: msghdr = zeroed();
+                m.msg_name = &a.s as *const _ as *mut c_void;
+                m.msg_namelen = a.len;
+                m.msg_iov = &mut iov;
+                m.msg_iovlen = 1;
+                m.msg_control = ctl.as_mut_ptr() as *mut c_void;
+                m.msg_controllen = CMSG_SPACE(2) as _;
+                let c = CMSG_FIRSTHDR(&m);
+                (*c).cmsg_level = IPPROTO_UDP;
+                (*c).cmsg_type = UDP_SEGMENT;
+                (*c).cmsg_len = CMSG_LEN(2) as _;
+                (CMSG_DATA(c) as *mut u16).write_unaligned(size as u16);
+                if sendmsg(self.fd, &m, 0) >= 0 || !matches!(errno(), EINVAL | EIO | EMSGSIZE | ENOPROTOOPT | EOPNOTSUPP) {
+                    return;
+                }
+                self.batches.set(false);
+            }
+        }
+        for p in d.chunks(size) {
+            self.send(a, p);
+        }
+    }
+    /// Receives datagrams of the returned size (the last may be shorter), end to end.
+    pub fn recv(&self, b: &mut [u8]) -> Option<(usize, Addr, usize)> {
         let mut a = Addr::empty();
-        a.len = size_of::<sockaddr_storage>() as socklen_t;
         loop {
-            let n = unsafe { recvfrom(self.fd, b.as_mut_ptr() as *mut c_void, b.len(), 0, &mut a.s as *mut _ as *mut sockaddr, &mut a.len) };
+            a.len = size_of::<sockaddr_storage>() as socklen_t;
+            #[cfg(target_os = "linux")]
+            let (n, size) = unsafe {
+                let mut iov = iovec { iov_base: b.as_mut_ptr() as *mut c_void, iov_len: b.len() };
+                let mut ctl = [0u64; 8];
+                let mut m: msghdr = zeroed();
+                m.msg_name = &mut a.s as *mut _ as *mut c_void;
+                m.msg_namelen = a.len;
+                m.msg_iov = &mut iov;
+                m.msg_iovlen = 1;
+                m.msg_control = ctl.as_mut_ptr() as *mut c_void;
+                m.msg_controllen = 64;
+                let n = recvmsg(self.fd, &mut m, 0);
+                let mut size = 0;
+                if n >= 0 {
+                    a.len = m.msg_namelen;
+                    let c = CMSG_FIRSTHDR(&m);
+                    if !c.is_null() && (*c).cmsg_level == IPPROTO_UDP && (*c).cmsg_type == UDP_GRO {
+                        size = (CMSG_DATA(c) as *const c_int).read_unaligned() as usize;
+                    }
+                }
+                (n, size)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (n, size) = unsafe { (recvfrom(self.fd, b.as_mut_ptr() as *mut c_void, b.len(), 0, &mut a.s as *mut _ as *mut sockaddr, &mut a.len), 0) };
             if n >= 0 {
-                return Some((n as usize, a));
+                return Some((n as usize, a, if size > 0 { size } else { (n as usize).max(1) }));
             }
             // An ICMP error from an earlier send surfaces here; it says nothing about the next datagram.
             if !matches!(errno(), ECONNREFUSED | EHOSTUNREACH | ENETUNREACH | EINTR) {

@@ -7,7 +7,7 @@ PARTIAL = re.compile(rb"\x1b(?:\[[0-9;:<=>?]*[ -/]*|[P_^X\]](?:[^\x07\x1b]|\x1b(
 HOME = os.path.expanduser("~")
 TOOLS = f"{HOME}/.cache/mirage-tools"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = {"rust": f"{ROOT}/rust/target/release/mirage"}
+BIN = {"rust": f"{ROOT}/rust/target/release/mrg"}
 
 
 class Term:
@@ -17,7 +17,7 @@ class Term:
         self.stream = pyte.ByteStream(self.screen)
         self.raw, self.carry, self.q, self.log = 0, b"", b"", []
         self.keep = b""
-        e = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", **(env or {}))
+        e = {**os.environ, **(env or {}), "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
         self.t0 = time.monotonic()
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -106,7 +106,7 @@ def connect(tool, cmd, extra=(), **kw):
         m = re.search(r"MOSH CONNECT (\d+) (\S+)", out)
         return Term([f"{TOOLS}/mosh/usr/bin/mosh-client", "10.9.0.2", m[1]], env={"MOSH_KEY": m[2]}, **kw)
     client, _, server = tool.partition("/")
-    return Term([BIN[client], "--ssh", f"ssh -F {F}", "--remote", BIN[server or client], *extra, "lab", "--", *cmd], **kw)
+    return Term([BIN[client], "-F", F, "--remote", BIN[server or client], *extra, "lab", "--", *cmd], **kw)
 
 
 def traffic():

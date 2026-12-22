@@ -1,12 +1,17 @@
 [package]
-name = "mirage"
-version = "0.1.0"
+name = "mrg"
+version = "0.2.0"
 edition = "2021"
 description = "A remote shell that feels local"
 
 [dependencies]
 libc = "0.2"
 chacha20poly1305 = { version = "0.10", default-features = false }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aes_armv8)'] }
 
 [profile.release]
 opt-level = 3

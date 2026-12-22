@@ -1,0 +1,9 @@
+# The aes and polyval crates use ARM's AES instructions only when asked to (they still check at run time).
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+
+# Rust brings all that is needed to link static Linux binaries, whatever machine this is built on.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

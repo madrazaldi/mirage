@@ -1,45 +1,49 @@
+mod cli;
 mod client;
 mod codec;
 mod link;
+mod mux;
+mod path;
 mod predict;
 mod server;
+mod streams;
 mod sys;
 mod vt;
 mod width;
 
 const USAGE: &str = "\
-mirage - a remote shell that feels local
+mrg - Mirage, a remote shell that feels local
 
 usage:
-  mirage [options] [user@]host [-- command...]   open a session
-  mirage attach [user@]host [session]            pick up a detached session
-  mirage ls [user@]host                          list sessions on a host
-  mirage kill [user@]host session                end a session
-  mirage install [user@]host                     copy mirage to a host over ssh
-  mirage version
+  mrg [options] [user@]host [command...]   open a session or run a command
+  mrg attach [options] [user@]host [session]   pick up a detached session
+  mrg ls [user@]host                       list sessions on a host
+  mrg kill [user@]host session             end a session
+  mrg cp [scp options] source... target    copy files (scp through mrg)
+  mrg sftp [sftp options] [user@]host      browse and copy files
+  mrg install [user@]host                  copy mrg to a host over ssh
+  mrg version
 
-options:
-  -p PORT                ssh port
-  -i FILE                ssh identity file
-  --ssh COMMAND          ssh command to use (default: ssh)
+All of ssh's options work and mean the same, such as -p -i -l -J -o -F -t -T -n -N -f -s
+-L -R -D -W -A -X -Y -g -v -q, and so do ssh's configuration files, keys and known hosts.
+On a host without mrg, plain ssh takes over.
+
+options of its own:
   --predict WHEN         local echo: adaptive (default), always, never
+  --hide-typing          send keys on a steady clock so that their timing gives nothing away
   --via PATH             auto (default), udp, or ssh for networks without UDP
   --ports LOW:HIGH       UDP ports the server may use (default 60001:60999)
-  --remote COMMAND       mirage command on the host (default: mirage)
+  --remote COMMAND       mrg command on the host (default: mrg)
+  --ssh COMMAND          ssh command to use (default: ssh)
   --stats FILE           write connection statistics on exit
 
-inside a session: Enter ~ . disconnects. Work still running on the host is kept.
+inside a session, after Enter: ~. disconnects (work still running on the host is kept),
+~^Z suspends, ~# counts forwarded connections, ~~ types a ~, ~? lists these.
 ";
 
-fn die(m: &str) -> ! {
-    eprintln!("mirage: {m}");
+pub fn die(m: &str) -> ! {
+    eprintln!("mrg: {m}");
     std::process::exit(255)
-}
-
-fn ports(s: &str) -> Option<(u16, u16)> {
-    let (a, b) = s.split_once(':').unwrap_or((s, s));
-    let (a, b) = (a.parse().ok()?, b.parse().ok()?);
-    (a > 0 && a <= b).then_some((a, b))
 }
 
 fn finish(r: Result<i32, String>) -> ! {
@@ -49,131 +53,108 @@ fn finish(r: Result<i32, String>) -> ! {
     }
 }
 
+pub fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2).filter_map(|k| u8::from_str_radix(s.get(2 * k..2 * k + 2)?, 16).ok()).collect()
+}
+
 fn server_main(v: &[String]) -> ! {
     let mut a = server::Args { size: (80, 24), ports: (60001, 60999), ..Default::default() };
     let mut names = vec![];
     let mut i = 0;
     while i < v.len() {
-        let val = || v.get(i + 1).cloned().unwrap_or_default();
-        match v[i].as_str() {
-            "--size" => {
-                let x = val();
-                let (c, r) = x.split_once('x').unwrap_or(("80", "24"));
-                a.size = (c.parse().unwrap_or(80).clamp(2, 2000), r.parse().unwrap_or(24).clamp(2, 1000));
-            }
-            "--ports" => a.ports = ports(&val()).unwrap_or_else(|| die("bad port range")),
-            "--term" => a.term = val(),
-            "--colorterm" => a.env.push(("COLORTERM".into(), val())),
-            "--term-program" => a.env.push(("TERM_PROGRAM".into(), val())),
-            "--term-version" => a.env.push(("TERM_PROGRAM_VERSION".into(), val())),
-            "--lang" => {
-                if std::env::var("LANG").map_or(true, |l| l.is_empty() || l == "C") {
-                    a.env.push(("LANG".into(), val()))
+        i += 1;
+        match v[i - 1].as_str() {
+            "--terminal" => a.terminal = true,
+            "--streams" => a.mux = true,
+            "--agent" => a.agent = true,
+            "--hold" => a.hold = true,
+            "--aes" => a.aes = true,
+            s if !s.starts_with("--") => names.push(s.to_string()),
+            s => {
+                let val = v.get(i).cloned().unwrap_or_default();
+                i += 1;
+                match s {
+                    "--size" => {
+                        let (c, r) = val.split_once('x').unwrap_or(("80", "24"));
+                        a.size = (c.parse().unwrap_or(80).clamp(2, 2000), r.parse().unwrap_or(24).clamp(2, 1000));
+                    }
+                    "--ports" => a.ports = cli::ports(&val).unwrap_or_else(|| die("bad port range")),
+                    "--term" => a.term = val,
+                    "--colorterm" => a.env.push(("COLORTERM".into(), val)),
+                    "--term-program" => a.env.push(("TERM_PROGRAM".into(), val)),
+                    "--term-version" => a.env.push(("TERM_PROGRAM_VERSION".into(), val)),
+                    "--lang" => {
+                        if std::env::var("LANG").map_or(true, |l| l.is_empty() || l == "C") {
+                            a.env.push(("LANG".into(), val))
+                        }
+                    }
+                    "--x11" => a.x11 = Some(val),
+                    "--subsystem" => a.subsystem = Some(val),
+                    "--open" => a.open = unhex(&val),
+                    "--" => {
+                        a.command = Some(String::from_utf8_lossy(&unhex(&val)).into_owned());
+                        break;
+                    }
+                    _ => die(&format!("this host's mrg does not know {s}; update it with mrg install")),
                 }
             }
-            "--" => {
-                let h = v.get(i + 1).map_or("", |s| s.as_str());
-                let b: Vec<u8> = (0..h.len() / 2).filter_map(|k| u8::from_str_radix(h.get(2 * k..2 * k + 2)?, 16).ok()).collect();
-                a.command = Some(String::from_utf8_lossy(&b).into_owned());
-                break;
-            }
-            _ => {
-                names.push(v[i].clone());
-                i += 1;
-                continue;
-            }
         }
-        i += 2;
     }
     let name = names.get(1).map_or("-", |s| s.as_str());
     match names.first().map(|s| s.as_str()) {
-        Some("new") => finish(server::new(a)),
-        Some("attach") => finish(server::attach(name, &a)),
+        Some("start") => finish(server::start(a, None)),
+        Some("attach") if a.terminal => finish(server::start(a, Some(name))),
         Some("ls") => std::process::exit(server::list()),
         Some("kill") => std::process::exit(server::kill_session(name)),
-        _ => die("unknown server command"),
+        _ => die("the two hosts have different versions; update the older one with mrg install"),
     }
 }
 
 fn main() {
-    let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = std::env::args();
+    let me = args.next().unwrap_or_default();
+    let v: Vec<String> = args.collect();
+    // Under the name ssh, this behaves like ssh and nothing else.
+    if me.rsplit('/').next() == Some("ssh") {
+        if v.is_empty() {
+            cli::exec(&[cli::real_ssh()]);
+        }
+        finish(streams::run(cli::parse(&v, "", true), false));
+    }
     let first = v.first().map(|s| s.as_str()).unwrap_or("");
     match first {
         "server" => server_main(&v[1..]),
-        "relay" => finish(server::relay(v.get(1).and_then(|p| p.parse().ok()).unwrap_or_else(|| die("bad port")))),
-        "version" | "--version" | "-V" => {
-            println!("mirage {} (rust)", env!("CARGO_PKG_VERSION"));
+        "relay" => finish(server::relay_to(&v[1..].iter().filter_map(|p| p.parse().ok()).collect::<Vec<_>>())),
+        "version" | "--version" => {
+            println!("mrg {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         "" | "help" | "--help" | "-h" => {
             print!("{USAGE}");
             return;
         }
+        "cp" => cli::with_us("scp", &v[1..]),
+        "sftp" => cli::with_us("sftp", &v[1..]),
         "__codec" | "__vt" => return selftest(&v),
         _ => {}
     }
-    let mut o = client::Opts { ssh: vec!["ssh".into()], host: String::new(), command: vec![], ports: "60001:60999".into(), predict: predict::Mode::Adaptive, via: "auto".into(), remote: "mirage".into(), attach: None, stats: None };
-    let mut extra = vec![];
     let verb = if ["attach", "ls", "kill", "install"].contains(&first) { first } else { "" };
-    let mut names = vec![];
-    let mut i = !verb.is_empty() as usize;
-    while i < v.len() {
-        let val = || v.get(i + 1).cloned().unwrap_or_else(|| die(&format!("{} needs a value", v[i])));
-        match v[i].as_str() {
-            "-p" | "-i" => extra.extend([v[i].clone(), val()]),
-            "--ssh" => o.ssh = val().split_whitespace().map(String::from).collect(),
-            "--predict" => {
-                o.predict = match val().as_str() {
-                    "adaptive" => predict::Mode::Adaptive,
-                    "always" => predict::Mode::Always,
-                    "never" => predict::Mode::Never,
-                    _ => die("--predict takes adaptive, always or never"),
-                }
-            }
-            "--via" => {
-                o.via = val();
-                if !["auto", "udp", "ssh"].contains(&o.via.as_str()) {
-                    die("--via takes auto, udp or ssh")
-                }
-            }
-            "--ports" => {
-                o.ports = val();
-                ports(&o.ports).unwrap_or_else(|| die("bad port range"));
-            }
-            "--remote" => o.remote = val(),
-            "--stats" => o.stats = Some(val()),
-            "--" => {
-                o.command = v[i + 1..].to_vec();
-                break;
-            }
-            s if s.starts_with('-') => die(&format!("unknown option {s}")),
-            s => {
-                names.push(s.to_string());
-                i += 1;
-                if names.len() == 1 && verb.is_empty() && i < v.len() && !v[i].starts_with('-') {
-                    // `mirage host command` works like ssh.
-                    o.command = v[i..].to_vec();
-                    break;
-                }
-                continue;
-            }
-        }
-        i += 2;
-    }
-    if o.ssh.is_empty() {
-        die("--ssh is empty");
-    }
-    o.ssh.extend(extra);
-    o.host = names.first().cloned().unwrap_or_else(|| die("no host given"));
-    let session = names.get(1).cloned();
+    let o = cli::parse(&v[!verb.is_empty() as usize..], verb, false);
     match verb {
-        "ls" => std::process::exit(client::simple(&o, "server ls")),
-        "kill" => std::process::exit(client::simple(&o, &format!("server kill {}", client::safe(&session.unwrap_or_else(|| die("which session?")))))),
-        "install" => finish(client::install(&o)),
-        "attach" => o.attach = Some(session.unwrap_or_default()),
-        _ => {}
+        "ls" => std::process::exit(streams::simple(&o, "server ls")),
+        "kill" => {
+            let s = o.session.clone().unwrap_or_else(|| die("which session?"));
+            std::process::exit(streams::simple(&o, &format!("server kill {}", client::safe(&s))))
+        }
+        "install" => finish(streams::install(&o)),
+        "attach" => {
+            if o.kind != cli::Kind::Terminal {
+                die("attaching needs a terminal");
+            }
+            finish(streams::run(o, true))
+        }
+        _ => finish(streams::run(o, false)),
     }
-    finish(client::run(&o))
 }
 
 /// Deterministic checks of the codec and the terminal model.
@@ -182,13 +163,14 @@ fn selftest(v: &[String]) {
     let data = std::fs::read(&v[1]).unwrap_or_else(|e| die(&e.to_string()));
     if v[0] == "__codec" {
         let step: usize = v.get(2).and_then(|x| x.parse().ok()).unwrap_or(1 << 20);
+        let fast = v.get(3).is_some();
         let (mut e, mut d) = (codec::Encoder::new(), codec::Decoder::new());
         let (mut out, mut back, mut t) = (vec![], vec![], [0u64; 2]);
         for c in data.chunks(step) {
             let mut c = c;
             while !c.is_empty() {
                 let a = sys::now();
-                let (n, b) = e.encode(c, link::MAX_BODY);
+                let (n, b) = e.encode(c, link::MAX_BODY, fast);
                 let m = sys::now();
                 d.decode(&b, &mut back).unwrap_or_else(|| die("decode failed"));
                 t[0] += m - a;
