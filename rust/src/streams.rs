@@ -2,7 +2,7 @@
 use crate::cli::{self, End, Kind, Opts};
 use crate::client;
 use crate::link::*;
-use crate::mux::{connect_request, listen_here, Exec, Listener, Mux, X11};
+use crate::mux::{connect_request, fd_id, listen_here, Exec, Listener, Mux, X11};
 use crate::path::*;
 use crate::sys::*;
 use libc::*;
@@ -385,7 +385,7 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
             }
             p
         };
-        let ((output, old), mut old_e) = (std(1), None);
+        let (output, old) = std(1);
         if joined {
             unsafe {
                 input = fcntl(input, F_DUPFD_CLOEXEC, 3);
@@ -404,13 +404,19 @@ fn pipes(o: &Opts, mut s: Side, mut back: Option<&mut Background>, mut ask: Vec<
                 keys = Some(Escape { key: o.escape, line: true, held: false });
             }
         }
+        let mut outputs = vec![output];
         if !joined {
-            let (error, old) = std(2);
+            let (error, old_e) = std(2);
             s.mux.exec(input, output, error, own);
-            old_e = old;
+            match old_e {
+                Some((_, flags)) => s.mux.restore(&[error], flags),
+                // The same thing as the output, so that made it nonblocking already.
+                None if fd_id(output) == fd_id(error) => outputs.push(error),
+                None => {}
+            }
         }
-        for (fd, flags) in old.into_iter().chain(old_e) {
-            s.mux.restore(fd, flags);
+        if let Some((_, flags)) = old {
+            s.mux.restore(&outputs, flags);
         }
     }
     let every = o.conf.number("serveraliveinterval") * 1_000_000;

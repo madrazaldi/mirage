@@ -209,6 +209,13 @@ elif case == "limits":     # what the user's settings forbid stays forbidden
     t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9040:localhost:1", "lab", f"touch {L}/ran; sleep 9"]); t.pump(5); check("nor in a program that would stay", t.dead and not os.path.exists(f"{L}/ran"), t.text())
     t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9040:localhost:1", "lab"]); t.pump(5); check("nor does a shell start", t.dead and "$" not in t.text() and ">" not in t.text() and "Could not request" in t.text(), t.text()); r = run([*SSH, "lab", f"{BIN['rust']} server ls"]); check("and none is left behind", r[0] == 0 and b"no sessions" in r[1].lower() + r[2].lower(), r)
     t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9042:localhost:1", "lab", "echo here we go; read x; echo $x$x"]); t.pump(6, lambda: "here we go" in t.text()); t.write(b"ab\r"); check("but one does if all is well", t.pump(3, lambda: "abab" in t.text()), t.text())
+    t = Term([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9044:localhost:1", "lab", "stty -echo; head -c 400400 | wc -c"]); os.set_blocking(t.fd, False); d = (b"x" * 1000 + b"\n") * 400; at = 0; end = time.monotonic() + 8
+    time.sleep(0.3)
+    while at < len(d) and time.monotonic() < end:
+        try: at += os.write(t.fd, d[at:at + 4096])
+        except BlockingIOError: t.pump(0.01)
+    check("even after a long paste", t.pump(8, lambda: "400400" in t.text()), (at, t.text()[-300:]))
+    p = bg([*SSH, "lab", f"{BIN['rust']} server start --size 80x24 --ports 60001:60999 --term xterm --terminal --hold -- {b'sleep 9'.hex()}"]); p.stdout.readline(); r = run([*SSH, "lab", f"{BIN['rust']} server ls"]); p.kill(); check("nobody can attach before that", b"no sessions" in r[1], r)
     r = run([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9043:localhost:1", "lab", "timeout 3 wc -c"], b"abc"); check("and a command gets its input", r[:2] == (0, b"3\n"), r)
     r = run([*MRG, "-o", "ExitOnForwardFailure=yes", "-R", "9041:localhost:1", "-L", "8041:localhost:1", "lab", "echo ran"]); check("but it does if all is well", r == (0, b"ran\n", b""), r)
     f = f"{L}/taken"; open(f, "w").write("mine"); r = run([*MRG, "-R", f"{f}:localhost:7100", "lab", "echo"]); check("a file in the way of -R stays", open(f).read() == "mine" and b"failed" in r[2], r)
@@ -234,6 +241,10 @@ for i in range(4):
     far(7001); p = subprocess.Popen([*MRG, "-L", "8030:localhost:7001", "-W", "localhost:7001", "lab"], stdin=subprocess.PIPE, stdout=subprocess.PIPE); p.stdin.write(b"x"); p.stdin.flush(); r = p.stdout.read(1)
     check("-W forwards nothing else, as in ssh", r == b"X" and b":8030" not in run(["ss", "-Hltn"])[1], r); p.stdin.close(); p.wait(8)
     a, b = socket.socketpair(); a.settimeout(5); p = subprocess.Popen([*MRG, "-W", "localhost:7002", "lab"], stdin=b, stdout=b, stderr=subprocess.DEVNULL); r = until(lambda: a.recv(9) == b""); check("-W on a single socket, too", r); a.sendall(big); a.close(); check("with input after that", got(3) == md5 and p.wait(8) == 0); check("the socket is left as it was", b.getblocking() and not fcntl.fcntl(b, fcntl.F_GETFL) & os.O_NONBLOCK); b.close()
+    a, b = socket.socketpair(); p = subprocess.Popen([*MRG, "-L", "8060:localhost:7001", "lab", "echo x; exec >&-; head -c 3000000 /dev/zero >&2"], stdin=subprocess.DEVNULL, stdout=b, stderr=b); r = until(lambda: talk(8060)); time.sleep(1); r = talk(8060); check("errors nobody reads do not stop a forwarding", r == b"HELLO<eof>", r)
+    n = 0; a.settimeout(8)
+    while n < 3000002: n += len(a.recv(1 << 16))
+    check("and arrive in full", p.wait(8) == 0); check("with the socket as it was", not fcntl.fcntl(b, fcntl.F_GETFL) & os.O_NONBLOCK)
     same("-- before the host", ["--", "lab", "-x", "y"], norm=lambda r: r[0]); same("options of the command stay its own", ["--", "lab", "echo", "-T", "-n"])
     ok = 0
     for i in range(8):

@@ -494,7 +494,6 @@ impl Server {
         self.state = (255, 0);
         self.repaint();
         self.orphan = false;
-        self.go();
         key
     }
     fn pump(&mut self, now: u64) {
@@ -559,9 +558,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
         unsafe { close(r) };
     }
     let sock = d.join(&me);
-    let _ = std::fs::remove_file(&sock);
-    let ctl = UnixListener::bind(&sock).map_err(|e| e.to_string())?;
-    let _ = ctl.set_nonblocking(true);
+    let mut ctl: Option<UnixListener> = None;
 
     let mut now = now();
     let mut s = Server {
@@ -594,6 +591,13 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
     let mut pty_open = true;
 
     loop {
+        // Until the program may start, nobody else can find this session.
+        if ctl.is_none() && s.gate.is_none() {
+            let _ = std::fs::remove_file(&sock);
+            let l = UnixListener::bind(&sock).map_err(|e| e.to_string())?;
+            let _ = l.set_nonblocking(true);
+            ctl = Some(l);
+        }
         let mut wake = s.link.deadline(now);
         if s.peer.is_none() {
             wake = u64::MAX;
@@ -613,7 +617,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
             pfd(s.udp.fd, POLLIN),
             pfd(if want_pty || !s.input.is_empty() { s.pty } else { -1 }, if want_pty { POLLIN } else { 0 } | if s.input.is_empty() { 0 } else { POLLOUT }),
             pfd(sig, POLLIN),
-            pfd(ctl.as_raw_fd(), POLLIN),
+            pfd(ctl.as_ref().map_or(-1, |c| c.as_raw_fd()), POLLIN),
         ];
         poll_until(&mut f, wake);
         now = crate::sys::now();
@@ -628,7 +632,8 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
                     }
                 }
             }
-            while s.input.len() < 1 << 16 {
+            // While the program is held back, what lets it start may be behind any amount of typing.
+            while s.input.len() < 1 << 16 || s.gate.is_some() {
                 let Some((k, body)) = s.link.pop() else { break };
                 match k {
                     K_RAW => s.input.push(&body),
@@ -667,7 +672,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
             }
         }
         s.input.write_to(s.pty);
-        s.link.hold_back(s.input.len() > 1 << 15);
+        s.link.hold_back(s.input.len() > 1 << 15 && s.gate.is_none());
         if f[1].revents & !POLLOUT != 0 && want_pty {
             if s.pending.is_empty() {
                 s.pending_at = now + s.hold(now);
@@ -736,7 +741,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
         }
 
         if f[3].revents != 0 {
-            if let Ok((mut c, _)) = ctl.accept() {
+            if let Some(Ok((mut c, _))) = ctl.as_ref().map(|c| c.accept()) {
                 let _ = c.set_nonblocking(false);
                 let _ = c.set_read_timeout(Some(std::time::Duration::from_millis(300)));
                 let mut m = String::new();
@@ -770,7 +775,7 @@ fn session(a: Args, term: &str, d: &std::path::Path, (udp, port, peer): (Udp, u1
             }
         }
         s.pump(now);
-        if (now - born > 60_000_000 && s.link.heard == born) || now - s.link.heard > ORPHAN_LIMIT {
+        if (now - born > 60_000_000 && s.link.heard == born) || (s.gate.is_some() && now - s.link.heard > 60_000_000) || now - s.link.heard > ORPHAN_LIMIT {
             unsafe {
                 kill(-s.pid, SIGHUP);
             }

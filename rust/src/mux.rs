@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{FromRawFd, IntoRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// How much one stream may have on its way to a reader that has not taken it yet.
@@ -91,8 +92,9 @@ struct Chan {
     eaten: usize,
     /// Whether `r` and `w` are the same socket, so that closing one says nothing to the other end.
     joint: bool,
-    /// The flags that `w` had when we got it.
-    flags: Option<i32>,
+    /// The flags that `w` had when we got it. They count for all copies of a descriptor, so the last
+    /// stream that uses one puts them back.
+    flags: Option<Rc<i32>>,
     /// Bytes to send as they are because compressing them did not help lately.
     plain: usize,
     dull: u32,
@@ -103,7 +105,7 @@ impl Chan {
         Chan { r, w, own: true, wait, out: Queue::default(), credit: WINDOW, read_done: false, eof_sent: false, inq: Queue::default(), in_eof: false, write_done: false, told_done: false, peer_done: false, eaten: 0, joint: false, flags: None, plain: 0, dull: 0, forward: true }
     }
     fn restore(&mut self) {
-        if let Some(f) = self.flags.take() {
+        if let Some(f) = self.flags.take().and_then(|f| Rc::try_unwrap(f).ok()) {
             unsafe { fcntl(self.w, F_SETFL, f) };
         }
     }
@@ -199,7 +201,7 @@ impl Listener {
         }
     }
 }
-fn fd_id(fd: i32) -> (u64, u64) {
+pub fn fd_id(fd: i32) -> (u64, u64) {
     let mut st: stat = unsafe { std::mem::zeroed() };
     unsafe { fstat(fd, &mut st) };
     (st.st_dev as u64, st.st_ino as u64)
@@ -626,9 +628,10 @@ impl Mux {
         let err = self.add(e);
         self.main = vec![id, err];
     }
-    /// Puts these flags back on an output of `exec` or `stdio` when it is done.
-    pub fn restore(&mut self, output: i32, flags: i32) {
-        self.chans.values_mut().filter(|c| c.w == output).for_each(|c| c.flags = Some(flags));
+    /// Puts these flags back when the outputs given to `exec` or `stdio` are done.
+    pub fn restore(&mut self, outputs: &[i32], flags: i32) {
+        let f = Rc::new(flags);
+        self.chans.values_mut().filter(|c| outputs.contains(&c.w)).for_each(|c| c.flags = Some(f.clone()));
     }
     /// Leaves the main stream alone until `request`.
     pub fn hold(&mut self) {
