@@ -1,0 +1,5 @@
+target/
+dist/
+__pycache__/
+# Recordings of real terminal sessions, made with bench/record.py
+bench/traces/
