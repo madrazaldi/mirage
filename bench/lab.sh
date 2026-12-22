@@ -32,6 +32,8 @@ UsePAM no
 PidFile none
 MaxStartups 100
 SetEnv XDG_RUNTIME_DIR=/run/lab
+X11Forwarding yes
+Subsystem sftp $(ls /usr/lib/ssh/sftp-server /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server 2>/dev/null | head -1)
 J
   cat > $LAB/ssh <<J
 Host lab

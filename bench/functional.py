@@ -4,7 +4,7 @@ from term import *
 tool, case = sys.argv[1:3]
 L = os.environ["LAB"]
 client, _, server = tool.partition("/")
-OPT = ["--ssh", f"ssh -F {L}/ssh", "--remote", BIN[server or client]]
+OPT = ["-F", f"{L}/ssh", "--remote", BIN[server or client]]
 fails = []
 def check(name, ok, info=""):
     print(("  ok   " if ok else "  FAIL ") + f"{tool:9} {case}: {name}" + ("" if ok else f"  {info!r}"))
@@ -92,7 +92,7 @@ elif case == "idle":       # a pause, then typing on a slow link: nothing is wro
     t = bash(); typ(t, "echo hi\r"); t.pump(4.5); seen = []
     for c in "echo again": t.write(c.encode()); seen += screens(t, 0.1)
     seen += screens(t, 0.8)
-    check("no false alarm after a pause", not any("mirage:" in s for s in seen), [s for s in seen if "mirage:" in s][:1])
+    check("no false alarm after a pause", not any("mrg:" in s for s in seen), [s for s in seen if "mrg:" in s][:1])
 elif case == "tailnet":    # the hook blocks UDP to the address ssh used, but not to the server's Tailscale one
     t = bash(["--stats", f"{L}/stats"]); typ(t, "echo direct\r"); t.pump(1); ok = t.text().count("direct") == 2
     typ(t, "exit\r"); t.pump(2); st = open(f"{L}/stats").read()

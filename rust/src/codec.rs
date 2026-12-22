@@ -1,9 +1,15 @@
 //! Streaming compressor for terminal output: LZ77 over a 256 KiB history plus an adaptive
 //! range coder. Both history and statistics persist across frames, so a small screen update
 //! costs a few bytes. Frames must be decoded in order.
+//!
+//! frame = (raw length << 1 | fast):varint body
+//!
+//! Fast frames use the same history but plain byte-aligned tokens: a third of the compression for a
+//! tenth of the work, for paths where the network is not what takes the time.
+//!   token = literals:4 match-4:4, each 15 continued in further bytes; literals; distance:u16 [u8]
 
 const WSIZE: usize = 1 << 18;
-const BUF: usize = 2 * WSIZE;
+const BUF: usize = 4 * WSIZE;
 const HBITS: u32 = 16;
 pub const MAX_CHUNK: usize = 32768;
 const MIN_MATCH: usize = 4;
@@ -127,8 +133,11 @@ pub struct Encoder {
     m: Model,
     buf: Vec<u8>,
     pos: usize,
+    /// Stream position of buf[0]. The tables hold stream positions, so sliding leaves them alone.
+    base: usize,
     head: Vec<u32>,
     prev: Vec<u32>,
+    dull: usize, // bytes left before trying hard again on data that does not compress
     state: usize,
     rep: usize,
 }
@@ -154,7 +163,7 @@ fn match_len(b: &[u8], a: usize, c: usize, end: usize) -> usize {
 
 impl Encoder {
     pub fn new() -> Self {
-        let mut e = Encoder { m: Model::new(), buf: vec![0; BUF], pos: 0, head: vec![0; 1 << HBITS], prev: vec![0; WSIZE], state: 0, rep: 1 };
+        let mut e = Encoder { m: Model::new(), buf: vec![0; BUF], pos: 0, base: 2 * WSIZE, dull: 0, head: vec![0; 1 << HBITS], prev: vec![0; WSIZE], state: 0, rep: 1 };
         e.buf[..DICT.len()].copy_from_slice(DICT);
         for i in 0..DICT.len() - 3 {
             e.insert(i);
@@ -165,32 +174,32 @@ impl Encoder {
     #[inline]
     fn insert(&mut self, i: usize) {
         let h = hash4(&self.buf[i..i + 4]);
-        self.prev[i & (WSIZE - 1)] = self.head[h];
-        self.head[h] = i as u32 + 1;
+        let p = self.base + i;
+        self.prev[p & (WSIZE - 1)] = self.head[h];
+        self.head[h] = p as u32;
     }
     fn slide(&mut self) {
         let d = self.pos - WSIZE;
         self.buf.copy_within(d..self.pos, 0);
-        let sub = |v: &mut u32| *v = v.saturating_sub(d as u32);
-        self.head.iter_mut().for_each(sub);
-        let mut p = vec![0u32; WSIZE];
-        for i in 0..WSIZE {
-            p[i] = self.prev[(i + d) & (WSIZE - 1)].saturating_sub(d as u32);
-        }
-        self.prev = p;
         self.pos = WSIZE;
+        self.base += d;
+        if self.base > u32::MAX as usize - 2 * BUF {
+            self.head.fill(0);
+            self.base = 2 * WSIZE;
+        }
     }
     fn find(&self, i: usize, end: usize, depth: usize) -> (usize, usize) {
         if i + MIN_MATCH > end {
             return (0, 0);
         }
         let (mut best, mut dist) = (0, 0);
+        let at = self.base + i;
         let mut c = self.head[hash4(&self.buf[i..i + 4])] as usize;
         for _ in 0..depth {
-            if c == 0 || i - (c - 1) >= WSIZE {
+            if at - c >= WSIZE {
                 break;
             }
-            let p = c - 1;
+            let p = c - self.base;
             if i + best < end && self.buf[p + best] == self.buf[i + best] {
                 let l = match_len(&self.buf, p, i, end);
                 let d = i - p;
@@ -203,13 +212,13 @@ impl Encoder {
                     }
                 }
             }
-            c = self.prev[p & (WSIZE - 1)] as usize;
+            c = self.prev[c & (WSIZE - 1)] as usize;
         }
         (best, dist)
     }
     /// Compresses a prefix of `input` into a body of at most `max_out` bytes.
     /// Returns the number of input bytes consumed and the body.
-    pub fn encode(&mut self, input: &[u8], max_out: usize) -> (usize, Vec<u8>) {
+    pub fn encode(&mut self, input: &[u8], max_out: usize, fast: bool) -> (usize, Vec<u8>) {
         let n = input.len().min(MAX_CHUNK);
         if self.pos + n > BUF {
             self.slide();
@@ -217,6 +226,12 @@ impl Encoder {
         let start = self.pos;
         let end = start + n;
         self.buf[start..end].copy_from_slice(&input[..n]);
+        if n > 4096 && (fast || self.dull > 0) {
+            let out = self.encode_fast(start, end, max_out);
+            let used = self.pos - start;
+            self.dull = self.dull.saturating_sub(used);
+            return (used, out);
+        }
         let (depth, lazy) = if n <= 4096 { (32, true) } else { (6, false) };
         let mut rc = RangeEnc::new(vec![0; 3]);
         let mut i = start;
@@ -282,11 +297,93 @@ impl Encoder {
         let mut out = rc.finish(3);
         // The raw length goes in front as a varint; slide it against the payload.
         let mut hdr = Vec::with_capacity(3);
-        crate::sys::put_varint(&mut hdr, used as u64);
+        crate::sys::put_varint(&mut hdr, (used as u64) << 1);
         let off = 3 - hdr.len();
         out[off..3].copy_from_slice(&hdr);
         out.drain(..off);
+        if n > 4096 && out.len() * 10 > used * 9 {
+            self.dull = 1 << 17;
+        }
         (used, out)
+    }
+
+    fn encode_fast(&mut self, start: usize, end: usize, max_out: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(max_out);
+        out.extend_from_slice(&[0; 3]);
+        let long = |out: &mut Vec<u8>, mut v: usize| {
+            while v >= 255 {
+                out.push(255);
+                v -= 255;
+            }
+            out.push(v as u8);
+        };
+        let (mut i, mut from) = (start, start);
+        let safe = end.saturating_sub(8);
+        // Bytes that literals from..to need, besides a match that follows them.
+        let cost = |n: usize| 1 + n + if n >= 15 { (n - 15) / 255 + 1 } else { 0 };
+        while i < safe {
+            if out.len() + cost(i - from) + 16 > max_out {
+                break;
+            }
+            let at = self.base + i;
+            let h = hash4(&self.buf[i..i + 4]);
+            let c = self.head[h] as usize;
+            self.prev[at & (WSIZE - 1)] = c as u32;
+            self.head[h] = at as u32;
+            let mut m = 0;
+            if at - c < WSIZE {
+                m = match_len(&self.buf, c - self.base, i, end);
+            }
+            if m < MIN_MATCH {
+                i += 1 + ((i - from) >> 5);
+                continue;
+            }
+            let d = at - c;
+            while i > from && i > d && self.buf[i - 1] == self.buf[i - 1 - d] {
+                i -= 1;
+                m += 1;
+            }
+            // A frame's few spare bytes hold the length of a match of up to 2 KB.
+            m = m.min(2048);
+            let (l, k) = (i - from, m - MIN_MATCH);
+            out.push((l.min(15) << 4 | k.min(15)) as u8);
+            if l >= 15 {
+                long(&mut out, l - 15);
+            }
+            out.extend_from_slice(&self.buf[from..i]);
+            if d < 0x8000 {
+                out.extend_from_slice(&(d as u16).to_le_bytes());
+            } else {
+                out.extend_from_slice(&[d as u8, (d >> 8) as u8 | 0x80, (d >> 15) as u8]);
+            }
+            if k >= 15 {
+                long(&mut out, k - 15);
+            }
+            i += m;
+            from = i;
+            if i + 2 < safe {
+                self.insert(i - 2);
+            }
+        }
+        // What is left goes as literals, as far as it fits.
+        let mut l = (if i < safe { i } else { end }) - from;
+        while l > 0 && out.len() + cost(l) > max_out {
+            l -= (out.len() + cost(l) - max_out).min(l);
+        }
+        if l > 0 {
+            out.push((l.min(15) << 4) as u8);
+            if l >= 15 {
+                long(&mut out, l - 15);
+            }
+            out.extend_from_slice(&self.buf[from..from + l]);
+        }
+        self.pos = from + l;
+        let mut hdr = Vec::with_capacity(3);
+        crate::sys::put_varint(&mut hdr, ((self.pos - start) as u64) << 1 | 1);
+        let off = 3 - hdr.len();
+        out[off..3].copy_from_slice(&hdr);
+        out.drain(..off);
+        out
     }
 }
 
@@ -364,15 +461,26 @@ impl Decoder {
         d.buf[..DICT.len()].copy_from_slice(DICT);
         d
     }
+    #[cfg(test)]
+    fn new_small() -> Self {
+        Decoder { m: Model::new(), buf: vec![0; BUF], pos: DICT.len(), state: 0, rep: 1 }
+    }
     pub fn decode(&mut self, body: &[u8], out: &mut Vec<u8>) -> Option<()> {
         let mut at = 0;
-        let n = crate::sys::get_varint(body, &mut at)? as usize;
+        let v = crate::sys::get_varint(body, &mut at)? as usize;
+        let n = v >> 1;
         if n > MAX_CHUNK {
             return None;
         }
         if self.pos + n > BUF {
             self.buf.copy_within(self.pos - WSIZE..self.pos, 0);
             self.pos = WSIZE;
+        }
+        if v & 1 == 1 {
+            let start = self.pos;
+            self.decode_fast(&body[at..], start + n)?;
+            out.extend_from_slice(&self.buf[start..self.pos]);
+            return Some(());
         }
         let mut rc = RangeDec { code: 0, range: u32::MAX, data: &body[at..], i: 0 };
         for _ in 0..4 {
@@ -412,17 +520,114 @@ impl Decoder {
             if self.rep > self.pos || self.pos + ml > end {
                 return None;
             }
-            let (p, d) = (self.pos, self.rep);
-            if d >= ml {
-                self.buf.copy_within(p - d..p - d + ml, p);
-            } else {
-                for k in 0..ml {
-                    self.buf[p + k] = self.buf[p + k - d];
-                }
-            }
-            self.pos += ml;
+            self.copy(self.rep, ml);
         }
         out.extend_from_slice(&self.buf[start..end]);
         Some(())
+    }
+
+    /// Repeats `n` bytes from `d` back.
+    #[inline]
+    fn copy(&mut self, d: usize, n: usize) {
+        let p = self.pos;
+        if d >= n {
+            self.buf.copy_within(p - d..p - d + n, p);
+        } else {
+            for k in p..p + n {
+                self.buf[k] = self.buf[k - d];
+            }
+        }
+        self.pos += n;
+    }
+
+    fn decode_fast(&mut self, b: &[u8], end: usize) -> Option<()> {
+        let mut at = 0;
+        let long = |at: &mut usize| -> Option<usize> {
+            let mut n = 15;
+            loop {
+                let x = *b.get(*at)?;
+                *at += 1;
+                n += x as usize;
+                if x < 255 {
+                    return Some(n);
+                }
+            }
+        };
+        while self.pos < end {
+            let t = *b.get(at)?;
+            at += 1;
+            let l = if t >> 4 == 15 { long(&mut at)? } else { (t >> 4) as usize };
+            if self.pos + l > end {
+                return None;
+            }
+            self.buf[self.pos..self.pos + l].copy_from_slice(b.get(at..at + l)?);
+            at += l;
+            self.pos += l;
+            if self.pos == end {
+                break;
+            }
+            let mut d = u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize;
+            at += 2;
+            if d & 0x8000 != 0 {
+                d = d & 0x7FFF | (*b.get(at)? as usize) << 15;
+                at += 1;
+            }
+            let m = MIN_MATCH + if t & 15 == 15 { long(&mut at)? } else { (t & 15) as usize };
+            if d == 0 || d > self.pos || self.pos + m > end {
+                return None;
+            }
+            self.copy(d, m);
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_in_any_mix_of_modes() {
+        let (mut e, mut d) = (Encoder::new(), Decoder::new());
+        let mut r = 1u64;
+        let mut rand = move || {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) as usize
+        };
+        let (mut data, mut back) = (vec![], vec![]);
+        while data.len() < 6 << 20 {
+            let kind = rand() % 4;
+            for _ in 0..rand() % 20_000 {
+                match kind {
+                    0 => data.push(rand() as u8),
+                    1 => data.push(b'a'),
+                    2 if data.len() > 5000 => data.push(data[data.len() - 1 - rand() % 3 - 4000]),
+                    _ => data.push(b"the quick brown fox\n"[rand() % 20]),
+                }
+            }
+        }
+        let mut i = 0;
+        while i < data.len() {
+            let n = (1 + rand() % 60_000).min(data.len() - i);
+            let max = 100 + rand() % 1100;
+            let (used, b) = e.encode(&data[i..i + n], max, rand() % 3 > 0);
+            assert!(used > 0 && b.len() <= max, "{used} {} {max}", b.len());
+            d.decode(&b, &mut back).unwrap();
+            i += used;
+        }
+        assert!(back == data);
+    }
+
+    #[test]
+    fn survives_garbage() {
+        let mut r = 7u64;
+        for _ in 0..20_000 {
+            let mut b = vec![];
+            for _ in 0..40 {
+                r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b.push((r >> 40) as u8);
+            }
+            let _ = Decoder::new_small().decode(&b, &mut vec![]);
+        }
     }
 }

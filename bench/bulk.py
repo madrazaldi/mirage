@@ -19,7 +19,7 @@ def usage(names):
     return cpu, rss / 1024
 f = open(f"/proc/{t.pid}/stat").read().rsplit(")", 1)[1].split(); ccpu = (int(f[11]) + int(f[12])) / HZ
 crss = int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{t.pid}/status").read())[1]) / 1024
-tot, _ = usage({"mirage", "ssh", "sshd", "sshd-session", "mosh-server", "mosh-client"})
-_, srss = usage({"mosh-server"} if tool == "mosh" else {"sshd-session"} if tool == "ssh" else {"mirage"})
+tot, _ = usage({"mrg", "ssh", "sshd", "sshd-session", "mosh-server", "mosh-client"})
+_, srss = usage({"mosh-server"} if tool == "mosh" else {"sshd-session"} if tool == "ssh" else {"mrg"})
 res = dict(tool=tool, seconds=round(end - a, 2) if end else None, wire=sum(b1) - sum(b0), shown=t.raw - r0, size=os.path.getsize(path), client_cpu=ccpu, total_cpu=round(tot, 2), client_mb=round(crss, 1), server_mb=round(srss, 1))
 json.dump(res, open(out, "w")); print(json.dumps(res)); t.close()

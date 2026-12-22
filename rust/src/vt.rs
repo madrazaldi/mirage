@@ -101,6 +101,16 @@ pub struct Vt {
     last: u32,
 }
 
+enum Skip {
+    To(usize),
+    After(usize),
+    No,
+}
+
+fn newlines(d: &[u8]) -> usize {
+    d.chunks(255).map(|c| c.iter().fold(0u8, |n, b| n + (*b == b'\n') as u8) as usize).sum()
+}
+
 fn in_table(t: &[(u32, u32)], c: u32) -> bool {
     t.binary_search_by(|r| if c < r.0 { std::cmp::Ordering::Greater } else if c > r.1 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }).is_ok()
 }
@@ -367,9 +377,106 @@ impl Vt {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
+        let mut at = 0;
+        // Of a flood, only what stays within reach has to be laid out.
+        while data.len() - at > 8192 {
+            match self.skip(&data[at..]) {
+                Skip::To(n) => at += n,
+                Skip::After(n) => {
+                    self.draw(&data[at..at + n]);
+                    at += n;
+                }
+                Skip::No => break,
+            }
+        }
+        self.draw(&data[at..]);
+    }
+
+    /// Looks for a stretch of plain, possibly coloured lines that will all have scrolled out of
+    /// the history by the end of `d`, and moves past it with only its lasting effects.
+    fn skip(&mut self, d: &[u8]) -> Skip {
+        if !self.at_ground() || self.alt || self.top != 0 || self.bot != self.rows - 1 {
+            return Skip::No;
+        }
+        // How far does it consist of lines whose only lasting effects are on the pen?
+        let mut at = 0;
+        let mut fx: Vec<(usize, usize)> = vec![];
+        while at < d.len() {
+            let block = &d[at..(at + 64).min(d.len())];
+            if !block.iter().fold(false, |x, &b| x | (b < 32 && b != 9 && b != 10 && b != 13)) {
+                at += block.len();
+                continue;
+            }
+            at += block.iter().position(|&b| b < 32 && !matches!(b, 9 | 10 | 13)).unwrap();
+            let len = match &d[at..] {
+                [7, ..] => 1,
+                [14 | 15, ..] => {
+                    fx.push((at, 1));
+                    1
+                }
+                [0x1b, b'(' | b')', _, ..] => {
+                    fx.push((at, 3));
+                    3
+                }
+                [0x1b, b'[', r @ ..] => match r.iter().position(|b| !matches!(b, b'0'..=b'9' | b';' | b':')) {
+                    Some(p) if r[p] == b'm' => {
+                        fx.push((at, p + 3));
+                        p + 3
+                    }
+                    Some(p) if r[p] == b'K' => p + 3,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            if len == 0 {
+                break;
+            }
+            at += len;
+        }
+        // Lines from `end` on, which must start a fresh row, refill the screen and the history.
+        let plain = &d[..at];
+        let mut left = self.rows + self.scrollback_max + 1;
+        let mut end = at;
+        while end > 256 && left > 0 {
+            let n = newlines(&plain[end - 256..end]);
+            if n >= left {
+                break;
+            }
+            left -= n;
+            end -= 256;
+        }
+        loop {
+            let Some(p) = plain[..end].iter().rposition(|b| *b == b'\n') else { break };
+            left = left.saturating_sub(1);
+            if left == 0 && p > 0 && plain[p - 1] == b'\r' {
+                end = p + 1;
+                break;
+            }
+            end = p;
+        }
+        if left > 0 || !plain[..end].ends_with(b"\r\n") || newlines(&plain[..end]) <= self.rows {
+            // Too little to skip before something that has to be laid out in full.
+            let line = d[at..].iter().take(4096).position(|b| *b == b'\n').map_or(4096, |p| p + 1);
+            return if at < d.len() { Skip::After((at + line).min(d.len())) } else { Skip::No };
+        }
+        for (at, n) in fx.into_iter().filter(|f| f.0 < end) {
+            d[at..at + n].iter().for_each(|b| self.byte(*b));
+        }
+        self.row = self.bot;
+        self.col = 0;
+        self.wrap = false;
+        Skip::To(end)
+    }
+
+    fn draw(&mut self, data: &[u8]) {
         let mut i = 0;
         while i < data.len() {
             let b = data[i];
+            if b == b'\n' && self.st == St::Ground && self.u8n == 0 {
+                self.index();
+                i += 1;
+                continue;
+            }
             if self.st == St::Ground && self.u8n == 0 && (32..127).contains(&b) {
                 // Fast path: a run of plain ASCII within the current line.
                 if !self.wrap && !self.insert && !self.gfx[self.so as usize] {
@@ -1074,5 +1181,58 @@ impl Vt {
             }
         }
         s + &format!("cursor {} {} wrap {} alt {} on {} title {} style {:016x}\n", self.row, self.col, self.wrap as u8, self.alt as u8, self.cursor_on as u8, String::from_utf8_lossy(&self.title), h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipping_changes_nothing() {
+        let mut r = 3u64;
+        let mut rand = move |n: usize| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) as usize % n
+        };
+        let odd: [&[u8]; 14] = [b"\x1b[31m", b"\x1b[0;1;48;5;20m", b"\x1b[m\x1b[K", b"\x1b(0", b"\x1b(B", b"\x07", b"\x0e", b"\x0f", b"\x1b[4:3m", "\u{65e5}\u{672c}\u{e9}".as_bytes(), b"\t", b"\x1b]0;title\x07", b"\x1b[?2004h", b"\x1b[5;10r\x1b[r"];
+        let mut skipped = 0;
+        for round in 0..400 {
+            let (cols, rows, hist) = (20 + rand(100), 2 + rand(40), rand(2) * rand(120));
+            let (mut a, mut b) = (Vt::new(cols, rows, hist), Vt::new(cols, rows, hist));
+            let kinds = if round % 3 == 0 { 14 } else { 11 };
+            for _ in 0..3 {
+                let mut d = vec![];
+                while d.len() < 60_000 {
+                    for _ in 0..rand(cols * 2) {
+                        d.push(32 + rand(95) as u8);
+                    }
+                    if rand(4) == 0 {
+                        d.extend_from_slice(odd[rand(kinds)]);
+                    }
+                    d.extend_from_slice(if rand(50) == 0 { b"\n" } else { b"\r\n" });
+                    if kinds == 14 && rand(3) > 0 {
+                        d.extend_from_slice(b"plain\r\n");
+                    }
+                }
+                let cut = d.len() - rand(40);
+                a.draw(&d[..cut]);
+                a.draw(&d[cut..]);
+                if let Skip::To(_) = b.skip(&d[..cut]) {
+                    skipped += 1;
+                }
+                b = Vt::new(cols, rows, hist);
+                b.feed(&d[..cut]);
+                b.feed(&d[cut..]);
+                let mut c = Vt::new(cols, rows, hist);
+                c.draw(&d);
+                for (x, y) in [(b.dump().into_bytes(), c.dump().into_bytes()), (b.repaint(), c.repaint())] {
+                    let i = (0..x.len().max(y.len())).find(|&i| x.get(i) != y.get(i));
+                    let show = |v: &[u8]| i.map(|i| String::from_utf8_lossy(&v[i.saturating_sub(60).min(v.len())..(i + 60).min(v.len())]).into_owned());
+                    assert_eq!(show(&x), show(&y), "round {round}, {cols}x{rows}, history {hist}");
+                }
+            }
+        }
+        assert!(skipped > 300, "{skipped}");
     }
 }
